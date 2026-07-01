@@ -1,0 +1,10 @@
+pymongo
+pymilvus
+python-dotenv
+
+sentence-transformers
+numpy
+pandas
+tqdm
+
+streamlit
