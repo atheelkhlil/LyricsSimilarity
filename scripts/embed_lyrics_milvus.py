@@ -17,7 +17,7 @@ MILVUS_URI = "http://localhost:19530"
 MILVUS_COLLECTION = "lyric_chunks"
 
 EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
-CHUNK_SIZE_WORDS = 120
+CHUNK_SIZE_WORDS = 60
 CHUNK_OVERLAP_WORDS = 20
 READ_CHUNK_SIZE = 50_000
 FLUSH_SIZE = 512
@@ -38,12 +38,21 @@ def load_lyric_rows():
     return rows
 
 
-def chunk_text(text, size=CHUNK_SIZE_WORDS, overlap=CHUNK_OVERLAP_WORDS):
+MIN_CHUNK_WORDS = 15
+
+
+def chunk_text(text, size=CHUNK_SIZE_WORDS, overlap=CHUNK_OVERLAP_WORDS, min_words=MIN_CHUNK_WORDS):
     words = text.split()
     if not words:
         return []
     step = size - overlap
-    return [" ".join(words[i : i + size]) for i in range(0, len(words), step)]
+    chunks = [" ".join(words[i : i + size]) for i in range(0, len(words), step)]
+    if len(chunks) > 1:
+        # Winzige Rest-Chunks (z.B. 1-5 Woerter durch die Fenster-Modulo-Rechnung) erzeugen
+        # degenerierte Embeddings, die geometrisch unvorhersehbar "nah" an vielen Anfragen liegen
+        # koennen. Nur droppen wenn es noch andere, laengere Chunks fuer den Song gibt.
+        chunks = [c for c in chunks if len(c.split()) >= min_words]
+    return chunks
 
 
 def setup_milvus(embed_dim):
@@ -59,6 +68,7 @@ def setup_milvus(embed_dim):
     schema.add_field(field_name="chunk_index", datatype=DataType.INT16)
     schema.add_field(field_name="artist", datatype=DataType.VARCHAR, max_length=256)
     schema.add_field(field_name="title", datatype=DataType.VARCHAR, max_length=512)
+    schema.add_field(field_name="chunk_text", datatype=DataType.VARCHAR, max_length=6000)
 
     index_params = client.prepare_index_params()
     index_params.add_index(
@@ -113,6 +123,7 @@ def main():
                     "chunk_index": idx,
                     "artist": str(row["artist_name"])[:256],
                     "title": str(row["title"])[:512],
+                    "chunk_text": chunk_txt[:3000],
                 }
             )
 

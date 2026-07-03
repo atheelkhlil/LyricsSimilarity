@@ -49,7 +49,12 @@ def aggregate_hits(search_results, exclude_mongo_id=None):
                 continue
             score = hit["distance"]
             if mongo_id not in best or score > best[mongo_id]["score"]:
-                best[mongo_id] = {"score": score, "artist": entity["artist"], "title": entity["title"]}
+                best[mongo_id] = {
+                    "score": score,
+                    "artist": entity["artist"],
+                    "title": entity["title"],
+                    "chunk_text": entity.get("chunk_text"),
+                }
     return best
 
 
@@ -100,7 +105,7 @@ def main():
         collection_name=MILVUS_COLLECTION,
         data=vectors,
         limit=SEARCH_LIMIT_PER_CHUNK,
-        output_fields=["mongo_id", "chunk_index", "artist", "title"],
+        output_fields=["mongo_id", "chunk_index", "artist", "title", "chunk_text"],
     )
 
     best = aggregate_hits(results, exclude_mongo_id=exclude_mongo_id)

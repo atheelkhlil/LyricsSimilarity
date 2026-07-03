@@ -1,6 +1,8 @@
 pymongo
 pymilvus
 python-dotenv
+fastapi
+uvicorn
 
 sentence-transformers
 numpy

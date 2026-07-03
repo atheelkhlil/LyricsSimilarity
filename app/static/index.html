@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LyricsSimilarity</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div class="max-w-5xl mx-auto px-6 py-8">
+    <header class="mb-6">
+      <h1 class="text-3xl font-bold tracking-tight">🎵 LyricsSimilarity</h1>
+      <p class="text-slate-400 mt-1">Ähnlichkeitssuche über Songtext-Embeddings (MongoDB + Milvus)</p>
+    </header>
+
+    <nav class="flex gap-2 mb-6 border-b border-slate-800">
+      <button data-tab="search" class="tab-btn px-4 py-2 font-medium border-b-2">Suche</button>
+      <button data-tab="artists" class="tab-btn px-4 py-2 font-medium border-b-2">Künstler</button>
+      <button data-tab="map" class="tab-btn px-4 py-2 font-medium border-b-2">Karte</button>
+    </nav>
+
+    <!-- SUCHE -->
+    <section id="panel-search">
+      <div class="relative">
+        <input id="main-search" type="text" autocomplete="off"
+          placeholder="Song/Künstler suchen (Auswahl = Song-Vergleich) oder Songtext eingeben + Enter (Freitext-Suche) ..."
+          class="w-full rounded-xl bg-slate-900 border border-slate-700 p-4 text-sm focus:outline-none focus:border-emerald-400" />
+        <div id="suggestions" class="absolute z-20 left-0 right-0 mt-1 flex flex-col gap-1"></div>
+      </div>
+
+      <div class="mt-4">
+        <div class="text-xs uppercase tracking-wide text-slate-500 mb-2">Genre-Filter (auf aktuelle Ergebnisse)</div>
+        <div id="genre-chips" class="flex flex-wrap gap-2"></div>
+      </div>
+      <div class="mt-3">
+        <div class="text-xs uppercase tracking-wide text-slate-500 mb-2">Nach Künstler browsen</div>
+        <div id="artist-chips" class="flex flex-wrap gap-2"></div>
+      </div>
+
+      <div id="results-header" class="mt-6 text-sm text-slate-400"></div>
+      <div id="results" class="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-3"></div>
+    </section>
+
+    <!-- KUENSTLER -->
+    <section id="panel-artists" class="hidden">
+      <div id="artists-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+    </section>
+
+    <!-- KARTE -->
+    <section id="panel-map" class="hidden">
+      <p id="map-status" class="text-slate-400 text-sm mb-3">Lade Embedding-Karte ...</p>
+      <p id="map-purity" class="text-xs text-slate-500 mb-3"></p>
+
+      <div class="flex gap-2 mb-3">
+        <button id="map-color-artist" class="map-color-btn px-3 py-1.5 rounded-full text-sm bg-emerald-500 text-slate-950 font-medium">Nach Künstler</button>
+        <button id="map-color-genre" class="map-color-btn px-3 py-1.5 rounded-full text-sm bg-slate-800 text-slate-300 hover:bg-slate-700">Nach Genre</button>
+      </div>
+
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs uppercase tracking-wide text-slate-500">Filter</span>
+        <button id="map-filter-all" class="text-xs text-emerald-400 hover:underline">alle</button>
+        <button id="map-filter-none" class="text-xs text-emerald-400 hover:underline">keine</button>
+      </div>
+      <div id="map-filter-chips" class="flex flex-wrap gap-2 mb-4"></div>
+
+      <div id="embedding-map-chart" style="width:100%;height:600px;"></div>
+    </section>
+  </div>
+
+  <!-- DETAIL MODAL -->
+  <div id="modal-backdrop" class="hidden fixed inset-0 bg-black/70 z-30 flex items-center justify-center p-4">
+    <div id="modal-panel" class="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full max-h-[85vh] overflow-y-auto p-6 relative"></div>
+  </div>
+
+<script>
+const api = (path) => fetch(path).then(r => {
+  if (!r.ok) return r.json().then(e => { throw new Error(e.detail || r.statusText); });
+  return r.json();
+});
+
+function esc(value) {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+let artistsCache = [];
+let currentResults = [];
+let activeGenre = null;
+let mapLoaded = false;
+
+function findArtistInfo(artistName) {
+  if (!artistName) return null;
+  const lower = artistName.toLowerCase();
+  return artistsCache.find(a => {
+    const n = a.artist_name.toLowerCase();
+    return lower.includes(n) || n.includes(lower);
+  });
+}
+
+function genreBadgesHtml(genres) {
+  return (genres || []).slice(0, 4).map(g =>
+    `<span class="text-xs bg-slate-800 text-emerald-300 px-2 py-0.5 rounded-full">${esc(g)}</span>`
+  ).join(" ");
+}
+
+function scoreBarHtml(score) {
+  if (score === undefined || score === null) return "";
+  const pct = Math.max(0, Math.min(100, score * 100));
+  return `
+    <div class="flex items-center mt-2">
+      <div class="w-20 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+        <div class="h-full bg-emerald-400" style="width:${pct}%"></div>
+      </div>
+      <span class="text-xs text-slate-500 ml-2">${score.toFixed(3)}</span>
+    </div>
+  `;
+}
+
+function excerptHtml(text, maxLen) {
+  if (!text) return "";
+  const trimmed = text.length > maxLen ? text.slice(0, maxLen).trim() + " …" : text;
+  return `<div class="text-xs text-slate-500 italic mt-2 border-l-2 border-slate-700 pl-2">"${esc(trimmed)}"</div>`;
+}
+
+function songCardHtml(song) {
+  const artistName = song.artist || song.artist_name || "?";
+  const title = song.title || "?";
+  const info = findArtistInfo(artistName);
+  const genres = info ? info.genres : [];
+  const meta = song.release_date || song.year ? `<div class="text-xs text-slate-500 mt-1">${esc(song.release_date || song.year)}</div>` : "";
+  const id = song.mongo_id || song.id;
+  return `
+    <button class="song-card text-left p-4 rounded-xl bg-slate-900 border border-slate-800 hover:border-emerald-400 transition"
+      data-id="${esc(id)}">
+      <div class="font-medium">${esc(title)}</div>
+      <div class="text-slate-400 text-sm">${esc(artistName)}</div>
+      ${meta}
+      <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(genres)}</div>
+      ${scoreBarHtml(song.score)}
+      ${excerptHtml(song.chunk_text, 160)}
+    </button>
+  `;
+}
+
+function renderResults(items, headerText) {
+  currentResults = items;
+  document.getElementById("results-header").textContent = headerText || (items.length ? `${items.length} Ergebnis(se)` : "");
+  applyGenreFilterAndRender();
+}
+
+function applyGenreFilterAndRender() {
+  const el = document.getElementById("results");
+  let items = currentResults;
+  if (activeGenre) {
+    items = items.filter(s => {
+      const info = findArtistInfo(s.artist || s.artist_name);
+      return info && (info.genres || []).includes(activeGenre);
+    });
+  }
+  if (!items.length) {
+    el.innerHTML = `<p class="text-slate-500 text-sm col-span-2">Keine Ergebnisse.</p>`;
+    return;
+  }
+  el.innerHTML = items.map(songCardHtml).join("");
+  el.querySelectorAll(".song-card").forEach(btn => {
+    btn.addEventListener("click", () => openDetail(btn.dataset.id));
+  });
+}
+
+function buildGenreChips() {
+  const counts = {};
+  artistsCache.forEach(a => (a.genres || []).forEach(g => { counts[g] = (counts[g] || 0) + 1; }));
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([g]) => g);
+  const el = document.getElementById("genre-chips");
+  el.innerHTML = top.map(g => `<button class="genre-chip px-3 py-1 rounded-full text-xs bg-slate-800 text-slate-300 hover:bg-slate-700" data-genre="${esc(g)}">${esc(g)}</button>`).join("");
+  el.querySelectorAll(".genre-chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const g = btn.dataset.genre;
+      activeGenre = activeGenre === g ? null : g;
+      el.querySelectorAll(".genre-chip").forEach(b => {
+        b.className = "genre-chip px-3 py-1 rounded-full text-xs " + (b.dataset.genre === activeGenre ? "bg-emerald-500 text-slate-950 font-medium" : "bg-slate-800 text-slate-300 hover:bg-slate-700");
+      });
+      applyGenreFilterAndRender();
+    });
+  });
+}
+
+function buildArtistChips() {
+  const el = document.getElementById("artist-chips");
+  el.innerHTML = artistsCache.map(a => `<button class="artist-chip px-3 py-1 rounded-full text-xs bg-slate-800 text-slate-300 hover:bg-slate-700" data-artist="${esc(a.artist_name)}">${esc(a.artist_name)}</button>`).join("");
+  el.querySelectorAll(".artist-chip").forEach(btn => {
+    btn.addEventListener("click", () => browseArtist(btn.dataset.artist));
+  });
+}
+
+async function browseArtist(artistName) {
+  document.getElementById("main-search").value = "";
+  document.getElementById("suggestions").innerHTML = "";
+  activeGenre = null;
+  document.querySelectorAll(".genre-chip").forEach(b => b.className = "genre-chip px-3 py-1 rounded-full text-xs bg-slate-800 text-slate-300 hover:bg-slate-700");
+  const items = await api(`/api/songs?artist=${encodeURIComponent(artistName)}&limit=50`);
+  renderResults(items, `Songs von ${artistName} (${items.length})`);
+}
+
+let searchTimeout = null;
+const searchInput = document.getElementById("main-search");
+
+searchInput.addEventListener("input", () => {
+  clearTimeout(searchTimeout);
+  const q = searchInput.value.trim();
+  const box = document.getElementById("suggestions");
+  if (q.length < 2) { box.innerHTML = ""; return; }
+  searchTimeout = setTimeout(async () => {
+    const items = await api(`/api/songs?q=${encodeURIComponent(q)}&limit=6`);
+    box.innerHTML = items.map(s => `
+      <button class="suggestion-btn text-left px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 hover:border-emerald-400 text-sm"
+        data-id="${esc(s.id)}">
+        <span class="font-medium">${esc(s.artist_name || "?")}</span> — ${esc(s.title || "?")}
+      </button>
+    `).join("");
+    box.querySelectorAll(".suggestion-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        box.innerHTML = "";
+        searchInput.value = "";
+        openDetail(btn.dataset.id, /* alsoShowSimilarAsResults */ true);
+      });
+    });
+  }, 250);
+});
+
+searchInput.addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter") return;
+  const text = searchInput.value.trim();
+  if (!text) return;
+  document.getElementById("suggestions").innerHTML = "";
+  renderResults([], "Suche läuft ...");
+  try {
+    const items = await api(`/api/search?text=${encodeURIComponent(text)}&top_k=12`);
+    renderResults(items, `Freitext-Ergebnisse für "${text}"`);
+  } catch (err) {
+    document.getElementById("results").innerHTML = `<p class="text-red-400 text-sm col-span-2">${esc(err.message)}</p>`;
+  }
+});
+
+async function openDetail(id, alsoShowSimilarAsResults) {
+  const backdrop = document.getElementById("modal-backdrop");
+  const panel = document.getElementById("modal-panel");
+  backdrop.classList.remove("hidden");
+  panel.innerHTML = `<p class="text-slate-400 text-sm">Lade ...</p>`;
+  try {
+    const data = await api(`/api/songs/${id}/similar?top_k=12`);
+    const ref = data.reference;
+    const info = findArtistInfo(ref.artist_name);
+    const genres = info ? info.genres : [];
+    panel.innerHTML = `
+      <button id="modal-close" class="absolute top-4 right-4 text-slate-400 hover:text-slate-100">✕</button>
+      <h2 class="text-xl font-bold">${esc(ref.title)}</h2>
+      <p class="text-emerald-300">${esc(ref.artist_name)}</p>
+      <div class="mt-2 text-sm text-slate-400 space-y-0.5">
+        ${ref.release_date ? `<div>Release: ${esc(ref.release_date)}</div>` : ""}
+        ${!ref.release_date && ref.year ? `<div>Jahr: ${esc(ref.year)}</div>` : ""}
+        ${ref.duration ? `<div>Dauer: ${Math.round(ref.duration)}s</div>` : ""}
+        ${ref.artist_hotttnesss ? `<div>Hotness: ${ref.artist_hotttnesss.toFixed(2)}</div>` : ""}
+        ${info && info.country ? `<div>Land: ${esc(info.country)}</div>` : ""}
+      </div>
+      <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(genres)}</div>
+      <hr class="my-4 border-slate-800" />
+      <h3 class="text-sm uppercase tracking-wide text-slate-500 mb-2">Ähnliche Songs</h3>
+      <div id="modal-similar" class="flex flex-col gap-2"></div>
+    `;
+    document.getElementById("modal-close").addEventListener("click", closeDetail);
+    document.getElementById("modal-similar").innerHTML = data.similar.map(s => `
+      <button class="similar-item text-left p-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm" data-id="${esc(s.mongo_id)}">
+        <span class="font-medium">${esc(s.artist)}</span> — ${esc(s.title)}
+        <span class="text-slate-500 float-right">${s.score.toFixed(3)}</span>
+        ${excerptHtml(s.chunk_text, 140)}
+      </button>
+    `).join("") || `<p class="text-slate-500 text-sm">Keine ähnlichen Songs gefunden.</p>`;
+    document.querySelectorAll(".similar-item").forEach(btn => {
+      btn.addEventListener("click", () => openDetail(btn.dataset.id));
+    });
+
+    if (alsoShowSimilarAsResults) {
+      renderResults(data.similar, `Ähnlich zu ${ref.artist_name} — ${ref.title}`);
+    }
+  } catch (err) {
+    panel.innerHTML = `<button id="modal-close" class="absolute top-4 right-4 text-slate-400 hover:text-slate-100">✕</button><p class="text-red-400 text-sm">${esc(err.message)}</p>`;
+    document.getElementById("modal-close").addEventListener("click", closeDetail);
+  }
+}
+
+function closeDetail() {
+  document.getElementById("modal-backdrop").classList.add("hidden");
+}
+document.getElementById("modal-backdrop").addEventListener("click", (e) => {
+  if (e.target.id === "modal-backdrop") closeDetail();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(); });
+
+function setTab(tab) {
+  ["search", "artists", "map"].forEach(t => {
+    document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== tab);
+    const btn = document.querySelector(`.tab-btn[data-tab="${t}"]`);
+    btn.className = "tab-btn px-4 py-2 font-medium border-b-2 " + (t === tab ? "border-emerald-400 text-emerald-400" : "border-transparent text-slate-400 hover:text-slate-200");
+  });
+  if (tab === "map" && !mapLoaded) loadEmbeddingMap();
+}
+document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => setTab(btn.dataset.tab)));
+
+let mapPoints = [];
+let mapColorField = "artist"; // "artist" | "genre"
+let mapActiveCategories = new Set();
+
+function categoryOf(point) {
+  return mapColorField === "genre" ? (point.genre || "Unbekannt") : point.artist;
+}
+
+function allCategories() {
+  const counts = {};
+  mapPoints.forEach(p => { const c = categoryOf(p); counts[c] = (counts[c] || 0) + 1; });
+  return Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([c]) => c);
+}
+
+function renderMapFilterChips() {
+  const cats = allCategories();
+  const el = document.getElementById("map-filter-chips");
+  el.innerHTML = cats.map(c => `
+    <button class="map-cat-chip px-3 py-1 rounded-full text-xs" data-cat="${esc(c)}">${esc(c)}</button>
+  `).join("");
+  el.querySelectorAll(".map-cat-chip").forEach(btn => {
+    updateChipStyle(btn);
+    btn.addEventListener("click", () => {
+      const c = btn.dataset.cat;
+      if (mapActiveCategories.has(c)) mapActiveCategories.delete(c); else mapActiveCategories.add(c);
+      updateChipStyle(btn);
+      renderMapChart();
+    });
+  });
+}
+
+function updateChipStyle(btn) {
+  const active = mapActiveCategories.has(btn.dataset.cat);
+  btn.className = "map-cat-chip px-3 py-1 rounded-full text-xs " + (active ? "bg-emerald-500 text-slate-950 font-medium" : "bg-slate-800 text-slate-500");
+}
+
+function renderMapChart() {
+  const byCategory = {};
+  mapPoints.forEach(p => {
+    const c = categoryOf(p);
+    if (!mapActiveCategories.has(c)) return;
+    (byCategory[c] = byCategory[c] || []).push(p);
+  });
+  const traces = Object.entries(byCategory).map(([cat, pts]) => ({
+    x: pts.map(p => p.x),
+    y: pts.map(p => p.y),
+    text: pts.map(p => `${p.artist} — ${p.title}${mapColorField === "genre" ? " (" + (p.genre || "?") + ")" : ""}`),
+    mode: "markers",
+    type: "scattergl",
+    name: cat,
+    marker: { size: 5, opacity: 0.75 },
+  }));
+  Plotly.newPlot("embedding-map-chart", traces, {
+    paper_bgcolor: "transparent",
+    plot_bgcolor: "transparent",
+    font: { color: "#cbd5e1" },
+    margin: { t: 20 },
+    legend: { orientation: "h", y: -0.15 },
+    xaxis: { gridcolor: "#1e293b" },
+    yaxis: { gridcolor: "#1e293b" },
+  }, { responsive: true });
+}
+
+function setMapColorMode(field) {
+  mapColorField = field;
+  mapActiveCategories = new Set(allCategories());
+  document.getElementById("map-color-artist").className = "map-color-btn px-3 py-1.5 rounded-full text-sm " + (field === "artist" ? "bg-emerald-500 text-slate-950 font-medium" : "bg-slate-800 text-slate-300 hover:bg-slate-700");
+  document.getElementById("map-color-genre").className = "map-color-btn px-3 py-1.5 rounded-full text-sm " + (field === "genre" ? "bg-emerald-500 text-slate-950 font-medium" : "bg-slate-800 text-slate-300 hover:bg-slate-700");
+  renderMapFilterChips();
+  renderMapChart();
+}
+document.getElementById("map-color-artist").addEventListener("click", () => setMapColorMode("artist"));
+document.getElementById("map-color-genre").addEventListener("click", () => setMapColorMode("genre"));
+document.getElementById("map-filter-all").addEventListener("click", () => {
+  mapActiveCategories = new Set(allCategories());
+  renderMapFilterChips();
+  renderMapChart();
+});
+document.getElementById("map-filter-none").addEventListener("click", () => {
+  mapActiveCategories = new Set();
+  renderMapFilterChips();
+  renderMapChart();
+});
+
+async function loadEmbeddingMap() {
+  mapLoaded = true;
+  const status = document.getElementById("map-status");
+  status.textContent = "Berechne Embedding-Karte (t-SNE über alle Lyric-Chunks) ... kann beim ersten Mal bis zu einer Minute dauern.";
+  try {
+    const data = await api("/api/embedding-map");
+    mapPoints = data.points;
+    status.textContent = `${mapPoints.length} Chunks visualisiert (2D-Projektion via t-SNE).`;
+
+    const purityEl = document.getElementById("map-purity");
+    if (data.genre_purity !== null && data.genre_purity !== undefined) {
+      const pct = (v) => (v * 100).toFixed(1) + "%";
+      const lift = (v) => v ? v.toFixed(1) + "x" : "?";
+      purityEl.innerHTML =
+        `Stichprobe (${data.sample_size} Chunks, ${data.k} nächste Nachbarn je Chunk im Original-Embedding-Raum):<br/>` +
+        `<b>Genre:</b> ${pct(data.genre_purity)} der Nachbarn teilen das Genre ` +
+        `(Zufalls-Baseline ${pct(data.genre_baseline)} → Lift ${lift(data.genre_lift)})<br/>` +
+        `<b>Künstler:</b> ${pct(data.artist_purity)} der Nachbarn teilen den Künstler ` +
+        `(Zufalls-Baseline ${pct(data.artist_baseline)} → Lift ${lift(data.artist_lift)})<br/>` +
+        `<span class="text-slate-600">Lift = Purity ÷ Baseline. Erst der Lift macht Genre (grobe, wenige Kategorien) und ` +
+        `Künstler (feine, viele Kategorien) fair vergleichbar — die höhere Lift-Zahl zeigt das stärkere Signal.</span>`;
+    }
+
+    setMapColorMode("artist");
+  } catch (err) {
+    status.textContent = "Fehler beim Laden der Embedding-Karte: " + err.message;
+  }
+}
+
+async function init() {
+  artistsCache = await api("/api/artists");
+  buildGenreChips();
+  buildArtistChips();
+
+  const grid = document.getElementById("artists-grid");
+  grid.innerHTML = artistsCache.map(a => `
+    <button class="artist-card text-left p-4 rounded-lg bg-slate-900 border border-slate-800 hover:border-emerald-400 transition" data-artist="${esc(a.artist_name)}">
+      <div class="flex items-center justify-between">
+        <span class="font-medium">${esc(a.artist_name)}</span>
+        <span class="text-xs text-slate-500">${esc(a.country || "?")}</span>
+      </div>
+      <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(a.genres)}</div>
+    </button>
+  `).join("");
+  grid.querySelectorAll(".artist-card").forEach(btn => {
+    btn.addEventListener("click", () => {
+      setTab("search");
+      browseArtist(btn.dataset.artist);
+    });
+  });
+
+  setTab("search");
+}
+
+init();
+</script>
+</body>
+</html>

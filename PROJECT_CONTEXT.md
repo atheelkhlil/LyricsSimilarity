@@ -177,6 +177,148 @@ von der kostenlosen **MusicBrainz-API** an (kein API-Key nötig, aber Pflicht-`U
 - Warum nicht Spotify für Audio-Features (Tempo/Energy/Danceability) als Alternative: dieser Endpoint ist seit
   Ende 2024 für neue API-Zugänge gesperrt, deshalb verworfen.
 
+### Stufe 6: `app/main.py` + `app/static/index.html` — Web-UI
+
+FastAPI-Backend plus eine einzelne HTML-Datei als Frontend (Tailwind per CDN, Vanilla JS, **kein**
+Node/Vite-Build-Setup — bewusste Kurskorrektur gegenüber der ursprünglich besprochenen
+React+Vite+Tailwind-Idee, weil das für den Zeitrahmen des Praktikums unnötig viel Tooling-Overhead bedeutet
+hätte und ein einfaches HTML/JS/Tailwind-CDN-Setup optisch genauso "schön" wirkt).
+
+- **Neue Abhängigkeiten:** `fastapi`, `uvicorn` (in `requirements.txt` ergänzt, im `.venv` installiert).
+- Backend importiert die bestehende Logik direkt aus `scripts/embed_lyrics_milvus.py` und
+  `scripts/query_similarity.py` (kein Code-Duplikat) — dafür wird `scripts/` zur Laufzeit auf `sys.path`
+  gesetzt (`app/main.py`, oben im File). Das Embedding-Modell wird beim ersten `/api/search`-Aufruf einmal
+  geladen und danach im Prozess wiederverwendet (Singleton via Modul-globaler `_model`), nicht wie im
+  CLI-Skript bei jedem Aufruf neu geladen.
+- **Endpoints:** `GET /api/songs?q=&artist=` (Song-Suche/Autocomplete, s.u. Filter), `GET /api/artists` (die
+  21 Künstler inkl. Genres/Land aus Stufe 5), `GET /api/search?text=&top_k=` (Freitext-Ähnlichkeitssuche),
+  `GET /api/songs/{song_id}/similar?top_k=` (Song-basierte Ähnlichkeitssuche, holt die gespeicherten
+  Chunk-Vektoren direkt aus Milvus, kein Re-Embedding), `GET /api/embedding-map` (2D-t-SNE-Projektion aller
+  26.706 Chunk-Vektoren, s.u.).
+
+- **Redesign (Kurskorrektur):** die erste UI-Version (zwei Tabs, manueller Freitext/Song-Vergleich-Umschalter)
+  wurde vom Nutzer als "low functionality und nicht intuitiv" abgelehnt. Kompletter Rebuild mit:
+  - **Eine Suchleiste statt Modus-Umschalter**: Autocomplete-Dropdown beim Tippen (Song ausgewählt →
+    Song-Ähnlichkeitssuche), Enter ohne Auswahl → Freitext-Lyric-Suche. Kein manuelles Umschalten mehr.
+  - **Genre-Filter-Chips** (Top-14 nach Häufigkeit über die `artists`-Collection) filtern die aktuell
+    angezeigten Ergebnisse client-seitig.
+  - **Künstler-Chips/-Karten sind klickbar** → Browse-Modus (`/api/songs?artist=...`), zeigt alle Songs
+    dieses Künstlers.
+  - **Song-Detail-Modal** statt Sackgasse: Klick auf eine Karte öffnet ein Modal mit voller Metadaten-Anzeige
+    + einer eigenen "Ähnliche Songs"-Liste, deren Einträge wiederum anklickbar sind (Ketten-Navigation durch
+    den Ähnlichkeitsraum).
+  - **Neuer Tab "Karte"**: Plotly-Scatterplot (per CDN, `scattergl` wegen 26.706 Punkten) der t-SNE-Projektion,
+    farblich nach Künstler gruppiert, lazy geladen beim ersten Öffnen des Tabs.
+  - Kein Node/Vite — weiterhin reines HTML/JS + Tailwind-CDN, wie in der vorherigen Iteration entschieden.
+
+- **Zwei echte Bugs beim Testen gefunden und gefixt (nicht nur Kosmetik):**
+  1. `GET /api/songs?artist=Drake` matchte ursprünglich gegen **alle** 1.005.731 Mongo-Dokumente (auch die
+     reinen songs.csv-Metadaten-Zeilen ohne Lyrics), lieferte dadurch Rauschen wie "Gabrielle Drake" oder
+     "Hamid Drake" aus unabhängigen Klassik/Jazz-Alben. Fix: `search_songs()` filtert jetzt zusätzlich immer
+     auf `lyric_embedded: True` — das schränkt korrekt auf die 6.177 relevanten Songs ein, für die die
+     Ähnlichkeitssuche überhaupt Daten hat (behebt nebenbei auch einen zweiten Bug: Autocomplete konnte vorher
+     Songs ohne Embeddings vorschlagen, was beim Anklicken zu einem 404 in `/similar` geführt hätte).
+  2. `/api/embedding-map`: `milvus_client.query()` mit `offset`/`limit`-Pagination schlägt bei Milvus mit
+     `invalid max query result window, (offset+limit) should be in range [1, 16384]` fehl, sobald man über
+     16.384 Zeilen hinaus paginieren will (wir haben 26.706 Chunks) — das Fenster ist eine feste
+     Server-Grenze, nicht konfigurierbar über simple offset-Schleifen. Fix: `milvus_client.query_iterator()`
+     verwenden (dafür gedacht, umgeht das Fenster-Limit). Ergebnis geprüft: exakt 26.706 Punkte, keine
+     Duplikate/fehlende Zeilen. Berechnung (PCA→50 Dim, dann t-SNE→2D) dauert beim ersten Aufruf ca. 2 Minuten,
+     wird danach im Prozessspeicher gecacht (`_embedding_map_cache`, Folgeaufrufe < 1s).
+- **XSS-Absicherung nachgezogen:** die erste Frontend-Version hat Song-Titel/Künstlernamen/Fehlermeldungen
+  ungeschützt per Template-Literal in `innerHTML` eingefügt (klassisches Self-XSS-Muster, z.B. über einen
+  Songtitel mit `<`/`>` oder die Freitext-Sucheingabe). Ergänzt: `esc()`-Hilfsfunktion (HTML-Escaping), auf
+  alle dynamischen Werte angewendet, die in `innerHTML` landen. Werte, die nur per `textContent` gesetzt
+  werden (z.B. der Ergebnis-Header-Text), brauchen kein Escaping — dort *nicht* escapen, sonst werden
+  Sonderzeichen doppelt kodiert und falsch angezeigt.
+- **Verifikation:** alle Endpoints per `curl` end-to-end getestet (inkl. der beiden Bugfixes und der
+  Embedding-Map mit realer Punktzahl-Prüfung). JS-Syntax des Frontends per `node --check` validiert. Ein
+  echter visueller Browser-Test (Screenshot) wurde NICHT durchgeführt — auf dieser Windows-Maschine ist kein
+  `chromium-cli` verfügbar, und ein volles Playwright-Setup nur für einen UI-Check wurde vom Nutzer explizit
+  als unverhältnismäßig abgelehnt ("ich dachte voll die simple dings ohne node.js"). Nutzer wurde gebeten,
+  `http://127.0.0.1:8000` selbst im Browser zu öffnen — **Stand: visuelle Rückmeldung steht noch aus.**
+- **Start:** `.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000` (aus dem
+  Projektroot, damit die relativen Pfade in `app/main.py` stimmen). Bei Codeänderungen in `app/main.py` muss
+  der Server-Prozess neu gestartet werden (kein `--reload`); `app/static/index.html` wird dagegen bei jedem
+  Request frisch von der Platte gelesen, braucht keinen Neustart. Auf Windows zeigt `netstat -ano | grep 8000`
+  den Status auf Deutsch als `ABHÖREN` statt `LISTENING` — falls man nach einem blockierten Port sucht, mit
+  `grep ":8000"` ohne Status-Filter suchen und die PID per `taskkill //PID <id> //F` beenden.
+
+### Stufe 7: Baseline/Lift-Analyse + `chunk_text` in Milvus (Antwort auf "wie pruefe ich ob Ergebnisse richtig sind?")
+
+Ausgangspunkt: Nutzer bemaengelte, dass man bei einem Similarity-Treffer nur einen Score sieht, aber nicht
+*warum* zwei Songs als aehnlich gelten, und dass die erste Genre-vs-Kuenstler-Aussage aus Stufe 6
+("Genre hat leicht hoehere Purity als Kuenstler") ohne Baseline-Korrektur irrefuehrend war (Genre hat mit
+nur 12 Kategorien eine viel hoehere Zufalls-Trefferchance als Kuenstler mit 21 Kategorien).
+
+- **Baseline/Lift ergaenzt** in `compute_purity()` (`app/main.py`): `collision_probability()` berechnet die
+  Zufalls-Trefferwahrscheinlichkeit (Summe der quadrierten Anteile je Kategorie, ein Kollisions-/Gini-Simpson-Mass).
+  Lift = Purity / Baseline macht Genre (12 grobe Kategorien) und Kuenstler (21 feine Kategorien) fair vergleichbar.
+  **Finales, korrigiertes Ergebnis** (Stichprobe 2000 Chunks, 10 naechste Nachbarn im Original-384-dim-Raum):
+
+  | | Purity | Baseline | **Lift** |
+  |---|---|---|---|
+  | Genre | 48,7% | 13,3% | 3,65x |
+  | Kuenstler | 43,2% | 6,9% | **6,24x** |
+
+  **Die urspruengliche Aussage aus Stufe 6 war falsch** — nicht Genre, sondern **individueller Kuenstler-Stil
+  ist das staerkere Signal** im Embedding-Raum (deutlich hoeherer Lift). Genau das Problem, vor dem in der
+  Diskussion gewarnt wurde: rohe Prozentzahlen ohne Baseline-Normalisierung waeren fuer den Vortrag falsch
+  praesentiert worden. Lift-Werte werden jetzt im Karte-Tab unter der Statistik-Zeile mit Erklaerung angezeigt.
+- **`chunk_text` zu Milvus hinzugefuegt**: Milvus-Schema um `chunk_text` (VARCHAR, max_length=6000) erweitert,
+  `scripts/embed_lyrics_milvus.py` speichert jetzt den tatsaechlichen Lyric-Ausschnitt pro Chunk (nicht nur
+  das Embedding). `scripts/query_similarity.py` (`aggregate_hits`) und `app/main.py` (`search_text`,
+  `similar_to_song`) reichen `chunk_text` durch die Ergebnis-Kette. Frontend zeigt den Ausschnitt (gekuerzt,
+  in Anfuehrungszeichen, kursiv) unter jedem Suchtreffer/aehnlichen Song an — damit lassen sich Treffer jetzt
+  inhaltlich nachvollziehen statt nur der Score-Zahl zu vertrauen. Erfordert **kompletten Re-Embedding-Lauf**
+  (Milvus-Schema-Aenderung, Collection wird eh bei jedem Lauf neu angelegt) — Ergebnis nach Re-Lauf identisch
+  zu vorher: 6.177 Songs, 26.706 Chunks.
+- **Docker-Ausfall waehrend der Arbeit:** der komplette docker-compose-Stack (mongo/milvus/etcd/minio) war
+  zwischenzeitlich gestoppt (vermutlich Rechner-Ruhezustand/Neustart, alle Container "Exited" seit 8h).
+  MongoDB-Daten ueberlebten problemlos (liegen in benannten Volumes, `songs`- und `artists`-Collections
+  waren nach `docker-compose up -d` unveraendert vorhanden), Milvus mmusste dagegen komplett neu befuellt
+  werden (Milvus-Collection selbst wird von unserem Skript sowieso bei jedem Lauf gedroppt/neu angelegt,
+  war also kein zusaetzlicher Verlust). **Merke:** vor jedem Arbeitsblock kurz `docker ps` pruefen, ob der
+  Stack noch laeuft, bevor man sich ueber seltsame Verbindungsfehler wundert.
+
+### Stufe 8: Chunking-Granularitaets-Bug (vom Nutzer gefunden) + Fix
+
+**Bug-Report vom Nutzer:** eine komplette Strophe aus "Goodbyes" (Post Malone) manuell in die Freitext-Suche
+eingegeben ergab NICHT "Goodbyes" als Top-Treffer, sondern ein voellig anderes Lied ("Love the Way You Lie",
+Eminem). Systematisch nachgestellt und die Ursache gefunden (nicht das erste Mal geraten, sondern empirisch
+verifiziert durch mehrere gezielte curl-Tests mit Original-Chunk-Text, User-Formulierung, und Teilausschnitten):
+
+- **Ursache:** `chunk_text()` schneidet Lyrics in **festen 120-Wort-Fenstern ohne Ruecksicht auf Strophen-
+  grenzen**. Der gespeicherte Chunk enthielt daher eine Intro-Zeile VOR der Strophe, die der Nutzer eingegeben
+  hatte, zusammengemischt in einem Chunk. Ein User, der nur die reine Strophe eingibt (natuerliches Verhalten),
+  erzeugt eine Query, die nicht mehr gut zum laengeren, inhaltlich vermischten gespeicherten Chunk passt.
+  Verifiziert: exakter Chunk-Text -> Score 0.97 (Platz 1, korrekt). Nur die Strophe ohne Intro-Zeile -> Score
+  faellt so weit, dass ein komplett anderer Song vorne liegt. Mit vollem Chunk-Text (inkl. Intro-Zeile) wieder
+  korrekt Platz 1.
+- **Fix-Versuch 1:** `CHUNK_SIZE_WORDS` von 120 auf 60 reduziert (Overlap bleibt 20, `scripts/embed_lyrics_milvus.py`),
+  damit natuerliche Verszeilen eher in eines der kleineren Fenster passen. Re-Embedding lief durch: 61.892 Chunks
+  (vorher 26.706).
+- **Dabei neuer Bug entdeckt (Nebenwirkung von Fix 1):** kleinere Chunk-Groesse fuehrt dazu, dass der letzte
+  "Rest-Chunk" pro Song (durch die Fenster-Modulo-Rechnung) viel haeufiger nur noch 1-5 Woerter lang ist
+  (z.B. blosse Ad-Libs/Interjektionen wie "johb" oder "얼쑤"). Solche extrem kurzen, semantisch fast leeren
+  Chunks erzeugen degenerierte Embeddings, die geometrisch unvorhersehbar "nah" an vielen unterschiedlichen
+  Anfragen liegen koennen — Testergebnis danach: Top-Treffer fuer eine normale Liebes-Songtext-Anfrage waren
+  nur noch bedeutungslose 1-Wort-Fragmente.
+- **Fix 2:** `MIN_CHUNK_WORDS = 15` in `chunk_text()` ergaenzt — Chunks unter dieser Laenge werden verworfen,
+  ABER NUR wenn es fuer den Song noch andere (laengere) Chunks gibt (sehr kurze Songs mit insgesamt nur einem
+  Chunk verlieren dadurch nicht ihren einzigen Chunk und fallen nicht ganz aus dem Korpus).
+- **Finales Ergebnis nach beiden Fixes:** 6.177 Songs, **59.859 Chunks** (Chunk-Groesse 60/Overlap 20/Min-Laenge
+  15, statt urspruenglich 26.706 Chunks bei 120/20 ohne Min-Laenge). Bug-Repro-Fall UND allgemeiner
+  Gesundheitscheck ("i love you baby" -> saubere, thematisch passende Liebeslieder-Treffer) beide verifiziert.
+- **Lehre fuer die Doku/den Vortrag:** gutes Beispiel fuer "Big Data Data Quality"-Iteration — ein Nutzer-
+  Bugreport fuehrte zu einer echten methodischen Verbesserung (chunking-Strategie), deren erster Fix-Versuch
+  selbst einen neuen, subtileren Fehler einfuehrte, der erst durch systematisches Nachtesten (nicht nur den
+  urspruenglichen Fall, sondern auch einen allgemeinen Gesundheitscheck) aufgefallen ist.
+- **Workflow-Hinweis:** der Nutzer hat in dieser Stufe explizit angewiesen, lang laufende Prozesse (Server,
+  Embedding-Skripte) kuenftig NICHT mehr selbst zu starten, sondern nur noch Anweisungen dafuer zu geben
+  (siehe Claude-Memory `feedback_dont_run_long_processes`) — fuer diesen konkreten Fix-Vorgang aber explizit
+  eine Ausnahme gemacht ("mach du das doch bitte... ich will dass du kein mal nach Erlaubnis fragst").
+
 ## 5. Sonstige Entscheidungen / Diskussionen (ohne Code-Konsequenz)
 
 - **Kafka wurde diskutiert, aber bewusst nicht umgesetzt** — siehe Abschnitt 1. Falls später doch gewünscht:
@@ -186,25 +328,32 @@ von der kostenlosen **MusicBrainz-API** an (kein API-Key nötig, aber Pflicht-`U
 - **Reddit-Trend-Daten wurden als zweite Idee für heterogene Daten besprochen**, aber (noch) nicht umgesetzt
   (Poller über `praw`, der Hot-Posts aus Musik-Subreddits holt und mit den 21 Künstlern abgleicht). Falls Zeit
   bleibt, wäre das eine gute Ergänzung für die "Live/Big-Data"-Erzählung im Vortrag.
-- **UI-Diskussion:** Nutzer möchte explizit KEIN Streamlit ("soll schön sein"). Empfehlung war ein
-  FastAPI-Backend (wrapt die bestehende `query_similarity`-Logik als REST-Endpoints) plus ein
-  React+Vite+Tailwind-Frontend. Ideen für Features: Textsuche, Song-Ähnlichkeitssuche, 2D-Embedding-Karte
-  (t-SNE/UMAP über die 26.706 Chunk-Vektoren, einfärben nach Künstler oder — jetzt möglich — nach Genre aus
-  der neuen `artists`-Collection), Force-Directed-Graph ähnlicher Songs, Song-Detailseite.
+- **UI-Diskussion:** Nutzer möchte explizit KEIN Streamlit ("soll schön sein"). Ursprüngliche Empfehlung war
+  FastAPI-Backend + React+Vite+Tailwind-Frontend, das wurde aber vor der Umsetzung noch einmal korrigiert
+  auf FastAPI + einfaches HTML/JS/Tailwind-CDN (siehe Stufe 6) — Begründung: kein Node/Vite-Tooling-Overhead
+  nötig für den Zeitrahmen des Praktikums. Die erste UI-Iteration (zwei Tabs, manueller Modus-Umschalter)
+  wurde vom Nutzer als "low functionality und nicht intuitiv" verworfen und durch ein deutlich
+  funktionsreicheres Redesign ersetzt (Details siehe Stufe 6: Suchleiste mit Autocomplete, Genre-Filter,
+  klickbare Künstler-Navigation, Song-Detail-Modal mit Ketten-Navigation, Embedding-Karte). Noch nicht
+  umgesetzt: Force-Directed-Graph ähnlicher Songs (war eine frühe Idee, aber nie konkret geplant).
 
 ## 6. Offene Punkte / To-Do
 
-1. **UI ist noch nicht begonnen.** Entscheidung UI-Stack steht (FastAPI + React/Vite/Tailwind), aber noch
-   nichts implementiert.
-2. **Reddit-Anbindung** (optionale zweite heterogene Datenquelle) — nur besprochen, nicht umgesetzt.
-3. **Genre-Nutzung in der Suche/Anzeige:** `artists`-Collection existiert, wird aber noch nirgends verknüpft
-   (z.B. `query_similarity.py` könnte Genre mit ausgeben, UI könnte danach filtern).
-4. **Vortrag (15 Min.) + Folien für Moodle** — noch nicht begonnen. LLM-Nutzung (Claude Code) muss laut
-   Aufgabenstellung deklariert werden.
-5. Kleinere offene Fragen, die nie explizit entschieden wurden: Deduplizierung von Mehrfachtreffern bei
+1. **UI-Redesign (Stufe 6) vom Nutzer visuell bestätigt** ("sieht gut aus"), aber mit zwei Kritikpunkten:
+   zu wenig Funktionalität, und keine Möglichkeit zu prüfen ob Ergebnisse inhaltlich richtig sind. Beides in
+   **Stufe 7** adressiert (`chunk_text`-Anzeige + Baseline/Lift-Statistik). Feinschliff/weiteres Feedback zur
+   Stufe-7-Ergänzung steht noch aus (Server wurde neu gestartet, aber visuelle Bestätigung des Nutzers zu
+   den Lyric-Ausschnitten und der Lift-Anzeige im Karte-Tab noch nicht eingegangen).
+2. **Reddit-Anbindung** (dritte heterogene Datenquelle) — Nutzer will das umsetzen, gerade in Planung.
+   `praw` (Reddit-API-Client) ist noch nicht installiert.
+3. **Vortrag (15 Min.) + Folien für Moodle** — noch nicht begonnen, laut Nutzer explizit niedrige Priorität
+   (Termin ist erst in ca. 2 Wochen ab dem 2026-07-02, Fokus liegt auf weiterer technischer Vertiefung).
+   LLM-Nutzung (Claude Code) muss laut Aufgabenstellung deklariert werden.
+4. Kleinere offene Fragen, die nie explizit entschieden wurden: Deduplizierung von Mehrfachtreffern bei
    Full-Outer-Join-Duplikaten (aktuell: alle Kombinationen werden behalten, keine Deduplizierung); ob
    `merged.csv` irgendwann durch einen direkten Mongo-Aggregation-Ansatz ersetzt werden soll (aktuell bewusst
-   nicht, siehe Begründung in Abschnitt 4/Stufe 1).
+   nicht, siehe Begründung in Abschnitt 4/Stufe 1); Force-Directed-Graph ähnlicher Songs (nie konkret geplant,
+   nur als Idee erwähnt).
 
 ## 7. Reproduktions-Reihenfolge
 
@@ -217,6 +366,7 @@ docker-compose up -d
 .venv\Scripts\python.exe scripts\embed_lyrics_milvus.py
 .venv\Scripts\python.exe scripts\enrich_artists_musicbrainz.py
 .venv\Scripts\python.exe scripts\query_similarity.py --artist "..." --title "..."
+.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000   # UI unter http://127.0.0.1:8000
 ```
 
 Alle Skripte sind idempotent (droppen/überschreiben ihre jeweiligen Ziel-Collections/-Dateien bei jedem Lauf).
