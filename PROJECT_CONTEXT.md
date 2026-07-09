@@ -355,9 +355,67 @@ verifiziert durch mehrere gezielte curl-Tests mit Original-Chunk-Text, User-Form
    nicht, siehe Begründung in Abschnitt 4/Stufe 1); Force-Directed-Graph ähnlicher Songs (nie konkret geplant,
    nur als Idee erwähnt).
 
-## 7. Reproduktions-Reihenfolge
+## 7. Probleme, Lösungen & mögliche Verbesserungen (Übersicht)
 
-Falls alles von Null neu aufgebaut werden muss (z.B. nach Datenänderung):
+Kompakte Referenz aller bisher aufgetretenen Probleme. Volles Detail steht jeweils in der referenzierten
+Stufe (Abschnitt 4). Diese Übersicht ist zum schnellen Scannen gedacht, nicht als Ersatz für die Details.
+
+### A. Gefundene Bugs — gelöst
+
+| # | Problem | Ursache | Lösung | Ref. |
+|---|---|---|---|---|
+| 1 | Full-Outer-Join auf Titel matchte falsche Songs zusammen (z.B. "Intro" verschiedener Künstler) | Join-Key war nur `title` | Join-Key auf (artist_norm, title_norm), beide normalisiert (lowercase, Akzente entfernt) | Stufe 1 |
+| 2 | `/api/songs?artist=Drake` lieferte irrelevante Treffer (z.B. "Gabrielle Drake" aus Jazz-Alben) | Filter lief über alle 1.005.731 Mongo-Dokumente, nicht nur die embedded Songs | Query erzwingt zusätzlich `lyric_embedded: True` | Stufe 6 |
+| 3 | `/api/embedding-map` crashte mit `invalid max query result window` | Milvus `query()` mit offset/limit ist auf 16.384 begrenzt, wir haben 26k+ Chunks | `milvus_client.query_iterator()` statt offset-Schleife | Stufe 6 |
+| 4 | Genre-Badges fehlten für BTS in der UI | Milvus speichert vollen CSV-Wert `"BTS (방탄소년단)"`, `artists`-Collection nur `"BTS"` | Fuzzy-Contains-Match statt Gleichheit (JS `findArtistInfo`, Python `find_primary_genre`) | Stufe 6 |
+| 5 | Sonderzeichen (é, 방탄소년단, …) wurden in der Windows-Konsole als `�` angezeigt | Windows-Terminal nutzt `cp1252` statt UTF-8 | `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` in den CLI-Skripten | Stufe 4/5 |
+| 6 | Self-XSS-Lücke im Frontend | Song-Titel/Künstler/Fehlermeldungen ungeschützt per Template-Literal in `innerHTML` | `esc()`-Escaping-Helper, konsequent auf alle dynamischen `innerHTML`-Werte angewendet (nicht auf `textContent`-Werte, sonst Doppel-Encoding) | Stufe 6 |
+| 7 | Genre-vs-Künstler-Vergleich in der Embedding-Karte war irreführend ("Genre gewinnt") | Rohe Purity-Prozentzahlen ohne Baseline-Korrektur verglichen — Genre hat mit 12 Kategorien eine viel höhere Zufallstrefferchance als Künstler mit 21 | `collision_probability()` + Lift = Purity/Baseline ergänzt. Korrigiertes Ergebnis: **Künstler-Lift (6,24x) > Genre-Lift (3,65x)** — Embeddings erfassen vor allem individuellen Künstler-Stil | Stufe 7 |
+| 8 | Suchergebnisse zeigten nur einen Score, keine Nachvollziehbarkeit | `chunk_text` wurde nie in Milvus gespeichert | Milvus-Schema um `chunk_text` (VARCHAR) erweitert, Re-Embedding, Anzeige als Zitat unter jedem Treffer | Stufe 7 |
+| 9 | Ganze Strophe aus bekanntem Song eingegeben ergab falschen Top-Treffer (Nutzer-Bugreport, Post Malone "Goodbyes") | Feste 120-Wort-Chunks ignorieren Strophengrenzen, gespeicherter Chunk enthielt zusätzliche Zeilen vor der Strophe | Chunk-Größe auf 60 Wörter reduziert (dichtere Fenster) | Stufe 8 |
+| 10 | Nach Fix von #9: Suchergebnisse wurden teils bedeutungsloser Datenmüll (z.B. "johb", "얼쑤") | Kleinere Chunk-Größe erzeugt häufiger winzige 1-5-Wort-Rest-Chunks mit degenerierten Embeddings | `MIN_CHUNK_WORDS = 15`-Filter in `chunk_text()`, kurze Rest-Chunks werden verworfen (außer es ist der einzige Chunk eines Songs) | Stufe 8 |
+
+### B. Akzeptierte Eigenschaften / bewusste Entscheidungen (kein "Fix" nötig, aber gut zu kennen)
+
+- **Nur 490 von 1.005.731 Mongo-Dokumenten haben einen echten Metadaten+Lyrics-Treffer.** Ursache: songs.csv
+  (Million Song Dataset) hat einen Cutoff um 2010/2011, die meisten Songs der 21 Künstler sind neuer. Kein
+  Bug, korrektes Full-Outer-Join-Verhalten — siehe auch Abschnitt C (musiXmatch als möglicher Ausweg).
+- **Docker-Container und der FastAPI-Server sind komplett unabhängig voneinander.** Container stoppen killt
+  den `uvicorn`-Prozess nicht, er läuft weiter, aber alle DB-Zugriffe schlagen fehl. Ist einmal live passiert
+  (Rechner-Ruhezustand stoppte den ganzen Docker-Stack, siehe Stufe 7-Textblock zu "Docker-Ausfall").
+  Mongo/Milvus-Daten überleben das dank benannter Docker-Volumes, aber die Milvus-Collection muss danach neu
+  befüllt werden (unser Skript droppt/erstellt sie ohnehin bei jedem Lauf neu) und der Server braucht einen
+  manuellen Neustart. **Gelöst:** `start.py` im Projektroot (plattformunabhängig, nutzt `sys.executable`)
+  macht `docker-compose up -d` + wartet auf Milvus-Health-Check + startet danach den Server — ein Befehl für
+  alle (`<venv>/bin/python start.py` bzw. `.venv\Scripts\python.exe start.py` unter Windows). In der README
+  dokumentiert.
+- **Kein automatisierter visueller Browser-Test möglich** — auf der Windows-Arbeitsmaschine ist kein
+  `chromium-cli`/Playwright verfügbar, ein Setup nur dafür wurde vom Nutzer als unverhältnismäßig abgelehnt.
+  Workaround: Nutzer bestätigt UI-Änderungen manuell im eigenen Browser statt automatisiertem Screenshot-Test.
+
+### C. Besprochene, aber (noch) nicht umgesetzte Lösungsideen
+
+- **Mehr Lyrics kostenlos + rechtlich sauber beschaffen** (Nutzerfrage): Lyrics sind primär ein
+  Urheberrechts-, kein Datenschutz-Thema. Optionen besprochen:
+  - **musiXmatch-Dataset** (offizieller MSD-Begleitdatensatz, nicht-kommerzielle Forschungslizenz, exakt per
+    `track_id` mit songs.csv verknüpfbar — würde auch das 490-Treffer-Problem aus Abschnitt B lösen). Haken:
+    nur Bag-of-Words (keine Wortreihenfolge), unser Sentence-Embedding-Chunking-Ansatz würde damit nicht
+    funktionieren, nur ein alternativer TF-IDF-artiger Ähnlichkeitsansatz.
+  - Weitere gescrapte Kaggle-Lyrics-Datasets (gleiches Rechtsprofil wie das aktuell genutzte).
+  - Genius-API direkt: liefert keine Volltexte, nur Metadaten — für "mehr Lyrics" ungeeignet.
+  - **Noch keine Entscheidung getroffen**, welche Richtung verfolgt wird.
+- **Reddit-Anbindung** (dritte heterogene Datenquelle, Poller über `praw`) — in Planung, `praw` noch nicht
+  installiert, kein Code existiert bisher.
+- **Force-Directed-Graph** ähnlicher Songs in der UI — nur einmal als Idee erwähnt, nie konkret geplant.
+- **Deduplizierung von Mehrfachtreffern** beim Full-Outer-Join (aktuell: alle Kombinationen werden behalten).
+- **Kafka-Ingestion-Pipeline** — bewusst nicht umgesetzt, da 2 NoSQL-DBs die Aufgabenanforderung bereits
+  erfüllen; Konzept (Producer/Consumer-Kette über Topics) steht in Abschnitt 5 falls doch gewünscht.
+
+## 8. Reproduktions-Reihenfolge
+
+**Normaler Start (Daten schon vorhanden):** `.venv\Scripts\python.exe start.py` (siehe README) — startet
+Docker-Stack + Server in einem Befehl. Die folgende volle Reihenfolge ist nur nötig, falls alles von Null
+neu aufgebaut werden muss (z.B. nach Datenänderung oder gelöschten Docker-Volumes):
 
 ```
 docker-compose up -d

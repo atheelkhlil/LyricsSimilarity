@@ -1,5 +1,8 @@
 import os
+import subprocess
 import sys
+import threading
+from datetime import datetime, timezone
 
 SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 sys.path.insert(0, os.path.abspath(SCRIPTS_DIR))
@@ -8,7 +11,7 @@ from typing import Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pymilvus import MilvusClient
@@ -246,6 +249,117 @@ def similar_to_song(song_id: str, top_k: int = 10):
     )
     best = aggregate_hits(results, exclude_mongo_id=song_id)
     return {"reference": serialize_song(doc), "similar": rank(best, top_k)}
+
+
+PIPELINE_STEPS = [
+    "merge_csv.py",
+    "import_mongo.py",
+    "embed_lyrics_milvus.py",
+    "enrich_artists_musicbrainz.py",
+    "import_genius_dataset.py",
+]
+
+pipeline_state = {
+    "status": "idle",  # idle | running | success | failed | stopped
+    "steps": [{"name": name, "status": "pending", "log": ""} for name in PIPELINE_STEPS],
+    "started_at": None,
+    "finished_at": None,
+}
+pipeline_lock = threading.Lock()
+current_process = None
+stop_requested = threading.Event()
+
+
+def run_pipeline(selected_steps=None):
+    global _embedding_map_cache, current_process
+
+    selected = set(selected_steps) if selected_steps else set(PIPELINE_STEPS)
+
+    stop_requested.clear()
+    for step in pipeline_state["steps"]:
+        step["status"] = "pending" if step["name"] in selected else "skipped"
+        step["log"] = ""
+    pipeline_state["status"] = "running"
+    pipeline_state["started_at"] = datetime.now(timezone.utc).isoformat()
+    pipeline_state["finished_at"] = None
+
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+
+    for i, script_name in enumerate(PIPELINE_STEPS):
+        if script_name not in selected:
+            continue
+
+        if stop_requested.is_set():
+            pipeline_state["steps"][i]["status"] = "cancelled"
+            pipeline_state["status"] = "stopped"
+            pipeline_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return
+
+        pipeline_state["steps"][i]["status"] = "running"
+        script_path = os.path.join(SCRIPTS_DIR, script_name)
+
+        process = subprocess.Popen(
+            [sys.executable, script_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        current_process = process
+        log_lines = []
+        for line in process.stdout:
+            log_lines.append(line.rstrip())
+            pipeline_state["steps"][i]["log"] = "\n".join(log_lines[-300:])
+        process.wait()
+        current_process = None
+
+        if stop_requested.is_set():
+            pipeline_state["steps"][i]["status"] = "cancelled"
+            pipeline_state["status"] = "stopped"
+            pipeline_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return
+
+        if process.returncode != 0:
+            pipeline_state["steps"][i]["status"] = "failed"
+            pipeline_state["status"] = "failed"
+            pipeline_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return
+
+        pipeline_state["steps"][i]["status"] = "success"
+
+    _embedding_map_cache = None  # naechster Aufruf berechnet mit den neuen Daten neu
+    pipeline_state["status"] = "success"
+    pipeline_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.post("/api/pipeline/start")
+def start_pipeline(steps: Optional[list[str]] = Body(default=None, embed=True)):
+    if steps:
+        unknown = set(steps) - set(PIPELINE_STEPS)
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unbekannte Schritte: {sorted(unknown)}")
+    with pipeline_lock:
+        if pipeline_state["status"] == "running":
+            raise HTTPException(status_code=409, detail="Pipeline laeuft bereits")
+        thread = threading.Thread(target=run_pipeline, args=(steps,), daemon=True)
+        thread.start()
+    return {"status": "started", "steps": steps or PIPELINE_STEPS}
+
+
+@app.post("/api/pipeline/stop")
+def stop_pipeline():
+    if pipeline_state["status"] != "running":
+        raise HTTPException(status_code=409, detail="Es laeuft gerade keine Pipeline")
+    stop_requested.set()
+    if current_process is not None:
+        current_process.terminate()
+    return {"status": "stopping"}
+
+
+@app.get("/api/pipeline/status")
+def get_pipeline_status():
+    return pipeline_state
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

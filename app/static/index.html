@@ -18,6 +18,7 @@
       <button data-tab="search" class="tab-btn px-4 py-2 font-medium border-b-2">Suche</button>
       <button data-tab="artists" class="tab-btn px-4 py-2 font-medium border-b-2">Künstler</button>
       <button data-tab="map" class="tab-btn px-4 py-2 font-medium border-b-2">Karte</button>
+      <button data-tab="pipeline" class="tab-btn px-4 py-2 font-medium border-b-2">Pipeline</button>
     </nav>
 
     <!-- SUCHE -->
@@ -65,6 +66,35 @@
       <div id="map-filter-chips" class="flex flex-wrap gap-2 mb-4"></div>
 
       <div id="embedding-map-chart" style="width:100%;height:600px;"></div>
+    </section>
+
+    <!-- PIPELINE -->
+    <section id="panel-pipeline" class="hidden">
+      <p class="text-slate-400 text-sm mb-4">
+        Datenbank-Aufbau in einzelnen Schritten. Häkchen setzen um nur bestimmte Schritte auszuführen,
+        oder alle für einen kompletten Neuaufbau. Manche Schritte dauern mehrere Minuten bis Stunden.
+      </p>
+
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs uppercase tracking-wide text-slate-500">Auswahl</span>
+        <button id="pipeline-select-all" class="text-xs text-emerald-400 hover:underline">alle</button>
+        <button id="pipeline-select-none" class="text-xs text-emerald-400 hover:underline">keine</button>
+      </div>
+      <div id="pipeline-steps" class="flex flex-col gap-2 mb-4"></div>
+
+      <div class="flex gap-2">
+        <button id="pipeline-start-btn" class="px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 font-medium hover:bg-emerald-400">
+          Ausgewählte Schritte starten
+        </button>
+        <button id="pipeline-stop-btn" class="px-4 py-2 rounded-lg bg-red-600 text-white font-medium hover:bg-red-500" disabled>
+          Stoppen
+        </button>
+      </div>
+
+      <div class="mt-4">
+        <div class="text-xs uppercase tracking-wide text-slate-500 mb-2">Log (aktueller Schritt)</div>
+        <pre id="pipeline-log" class="bg-slate-900 border border-slate-800 rounded-lg p-3 text-xs text-slate-400 h-64 overflow-y-auto whitespace-pre-wrap"></pre>
+      </div>
     </section>
   </div>
 
@@ -304,12 +334,13 @@ document.getElementById("modal-backdrop").addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(); });
 
 function setTab(tab) {
-  ["search", "artists", "map"].forEach(t => {
+  ["search", "artists", "map", "pipeline"].forEach(t => {
     document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== tab);
     const btn = document.querySelector(`.tab-btn[data-tab="${t}"]`);
     btn.className = "tab-btn px-4 py-2 font-medium border-b-2 " + (t === tab ? "border-emerald-400 text-emerald-400" : "border-transparent text-slate-400 hover:text-slate-200");
   });
   if (tab === "map" && !mapLoaded) loadEmbeddingMap();
+  if (tab === "pipeline") pollPipelineOnce();
 }
 document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => setTab(btn.dataset.tab)));
 
@@ -425,6 +456,104 @@ async function loadEmbeddingMap() {
     status.textContent = "Fehler beim Laden der Embedding-Karte: " + err.message;
   }
 }
+
+const PIPELINE_ICONS = { pending: "⏳", running: "🔄", success: "✅", failed: "❌", cancelled: "🛑", skipped: "⚪" };
+let pipelineSelectedSteps = null; // null = noch nicht initialisiert, dann Default: alle an
+
+function renderPipelineStatus(data) {
+  if (pipelineSelectedSteps === null) {
+    pipelineSelectedSteps = new Set(data.steps.map(s => s.name));
+  }
+  const isRunning = data.status === "running";
+
+  const stepsEl = document.getElementById("pipeline-steps");
+  stepsEl.innerHTML = data.steps.map(s => `
+    <label class="flex items-center gap-2 text-sm ${isRunning ? "" : "cursor-pointer"}">
+      <input type="checkbox" class="pipeline-step-checkbox" data-step="${esc(s.name)}"
+        ${pipelineSelectedSteps.has(s.name) ? "checked" : ""} ${isRunning ? "disabled" : ""} />
+      <span>${PIPELINE_ICONS[s.status] || "⏳"}</span>
+      <span class="font-mono">${esc(s.name)}</span>
+      <span class="text-slate-500">${esc(s.status)}</span>
+    </label>
+  `).join("");
+  stepsEl.querySelectorAll(".pipeline-step-checkbox").forEach(cb => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) pipelineSelectedSteps.add(cb.dataset.step);
+      else pipelineSelectedSteps.delete(cb.dataset.step);
+    });
+  });
+
+  const runningStep = data.steps.find(s => s.status === "running");
+  const lastStep = [...data.steps].reverse().find(s => s.log);
+  const logStep = runningStep || lastStep;
+  const logEl = document.getElementById("pipeline-log");
+  logEl.textContent = logStep ? logStep.log : "";
+  logEl.scrollTop = logEl.scrollHeight;
+
+  const startBtn = document.getElementById("pipeline-start-btn");
+  startBtn.disabled = isRunning;
+  startBtn.className = "px-4 py-2 rounded-lg font-medium " + (isRunning
+    ? "bg-slate-800 text-slate-500 cursor-not-allowed"
+    : "bg-emerald-500 text-slate-950 hover:bg-emerald-400");
+
+  const stopBtn = document.getElementById("pipeline-stop-btn");
+  stopBtn.disabled = !isRunning;
+  stopBtn.className = "px-4 py-2 rounded-lg font-medium " + (isRunning
+    ? "bg-red-600 text-white hover:bg-red-500"
+    : "bg-slate-800 text-slate-500 cursor-not-allowed");
+}
+
+async function pollPipelineOnce() {
+  const data = await api("/api/pipeline/status");
+  renderPipelineStatus(data);
+  if (data.status === "running") {
+    setTimeout(pollPipelineOnce, 2000);
+  }
+}
+
+document.getElementById("pipeline-select-all").addEventListener("click", async () => {
+  const data = await api("/api/pipeline/status");
+  pipelineSelectedSteps = new Set(data.steps.map(s => s.name));
+  renderPipelineStatus(data);
+});
+document.getElementById("pipeline-select-none").addEventListener("click", async () => {
+  pipelineSelectedSteps = new Set();
+  const data = await api("/api/pipeline/status");
+  renderPipelineStatus(data);
+});
+
+document.getElementById("pipeline-start-btn").addEventListener("click", async () => {
+  const steps = Array.from(pipelineSelectedSteps || []);
+  if (!steps.length) { alert("Keine Schritte ausgewählt."); return; }
+  if (!confirm(`${steps.length} Schritt(e) starten:\n${steps.join("\n")}\n\nKann je nach Schritt mehrere Minuten bis Stunden dauern. Fortfahren?`)) return;
+  try {
+    const resp = await fetch("/api/pipeline/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ steps }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json();
+      alert("Fehler beim Starten: " + (err.detail || resp.statusText));
+      return;
+    }
+  } catch (err) {
+    alert("Fehler beim Starten: " + err.message);
+    return;
+  }
+  pollPipelineOnce();
+});
+
+document.getElementById("pipeline-stop-btn").addEventListener("click", async () => {
+  if (!confirm("Laufenden Pipeline-Schritt abbrechen?")) return;
+  try {
+    await fetch("/api/pipeline/stop", { method: "POST" });
+  } catch (err) {
+    alert("Fehler beim Stoppen: " + err.message);
+    return;
+  }
+  pollPipelineOnce();
+});
 
 async function init() {
   artistsCache = await api("/api/artists");

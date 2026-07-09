@@ -44,7 +44,13 @@ ARTIST_NAMES = [
 def _get_json(url, params):
     headers = {"User-Agent": USER_AGENT}
     for attempt in range(1, MAX_RETRIES + 1):
-        response = requests.get(url, params=params, headers=headers, timeout=10)
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=10)
+        except requests.exceptions.RequestException as e:
+            wait = RATE_LIMIT_SECONDS * attempt * 2
+            print(f"    Netzwerkfehler ({e.__class__.__name__}), warte {wait:.1f}s (Versuch {attempt}) ...")
+            time.sleep(wait)
+            continue
         if response.status_code == 503:
             wait = RATE_LIMIT_SECONDS * attempt * 2
             print(f"    Rate-Limit getroffen, warte {wait:.1f}s (Versuch {attempt}) ...")
