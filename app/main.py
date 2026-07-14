@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -29,6 +30,38 @@ from embed_lyrics_milvus import (  # noqa: E402
     chunk_text,
 )
 from query_similarity import SEARCH_LIMIT_PER_CHUNK, aggregate_hits, get_song_vectors  # noqa: E402
+
+
+def get_song_chunks(milvus_client, mongo_id):
+    rows = milvus_client.query(
+        collection_name=MILVUS_COLLECTION,
+        filter=f'mongo_id == "{mongo_id}"',
+        output_fields=["chunk_index", "chunk_text"],
+    )
+    rows.sort(key=lambda r: r["chunk_index"])
+    return [r["chunk_text"] for r in rows]
+
+
+def reconstruct_lyrics(chunks):
+    """Fuegt die (nach chunk_index sortierten) Chunk-Texte eines Songs zu einem lesbaren
+    Gesamttext zusammen. Aufeinanderfolgende Chunks ueberlappen sich um CHUNK_OVERLAP_WORDS
+    Woerter (siehe chunk_text() in embed_lyrics_milvus.py) -- die werden hier abgeschnitten,
+    damit der Text nicht doppelt erscheint. Kann bei uebersprungenen Mini-Chunks (MIN_CHUNK_WORDS)
+    kleine Luecken/Unschaerfen haben, das ist als Naeherung akzeptiert."""
+    if not chunks:
+        return ""
+    parts = [chunks[0]]
+    for c in chunks[1:]:
+        words = c.split()
+        # Immer die ersten CHUNK_OVERLAP_WORDS abschneiden (das ist der Ueberlappungsbereich mit
+        # dem vorigen Chunk). Ist ein Chunk KUERZER/gleich der Ueberlappung (typisch beim kurzen
+        # letzten Rest-Chunk), besteht er komplett aus schon vorhandenem Text -> ganz weglassen.
+        # (Frueher wurde ein solcher Chunk faelschlich UNGESCHNITTEN angehaengt -> die letzten
+        # ~20 Woerter erschienen doppelt, z.B. bei kurzen Lincoln-Briefen.)
+        trimmed = " ".join(words[CHUNK_OVERLAP_WORDS:])
+        if trimmed:
+            parts.append(trimmed)
+    return "\n".join(parts)
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -68,9 +101,12 @@ def search_songs(q: Optional[str] = None, artist: Optional[str] = None, limit: i
     # (die anderen ~1 Mio. songs.csv-Zeilen ohne Lyrics wuerden sonst Autocomplete/Browse verrauschen).
     query = {"lyric_embedded": True}
     if q:
-        query["title"] = {"$regex": q, "$options": "i"}
+        query["title"] = {"$regex": re.escape(q), "$options": "i"}
     if artist:
-        query["artist_name"] = {"$regex": artist, "$options": "i"}
+        # re.escape, weil Kuenstlernamen Regex-Sonderzeichen enthalten koennen (z.B.
+        # "!!! (Chk Chk Chk)", '"Big" Mac McCann') -- ungeschuetzt wuerde die Regex nichts
+        # oder Falsches matchen. Substring-Match bleibt erhalten (z.B. "BTS" findet "BTS (방탄소년단)").
+        query["artist_name"] = {"$regex": re.escape(artist), "$options": "i"}
     docs = list(songs_col.find(query).limit(limit))
     return [serialize_song(d) for d in docs]
 
@@ -78,6 +114,38 @@ def search_songs(q: Optional[str] = None, artist: Optional[str] = None, limit: i
 @app.get("/api/artists")
 def list_artists():
     return list(artists_col.find({}, {"_id": 0}))
+
+
+@app.get("/api/artists/all")
+def list_all_artists(q: Optional[str] = None, offset: int = 0, limit: int = 60):
+    # Durchsucht/blaettert durch ALLE Kuenstler mit Lyrics (aktuell ~49k, nicht nur die 21
+    # kuratierten aus enrich_artists_musicbrainz.py). Standardsortierung nach Song-Anzahl
+    # absteigend (die Kuenstler mit den meisten Lyrics zuerst). Praefix-Regex (^...) bei der
+    # Suche, damit der bestehende artist_name-Index genutzt wird -- bei ~1,5 Mio. Songs waere
+    # eine freie Substring-Suche ohne Index deutlich langsamer.
+    match = {"lyric_embedded": True}
+    if q:
+        match["artist_name"] = {"$regex": "^" + re.escape(q), "$options": "i"}
+    pipeline = [
+        {"$match": match},
+        {"$group": {"_id": "$artist_name", "song_count": {"$sum": 1}}},
+        {"$sort": {"song_count": -1, "_id": 1}},
+        {"$skip": offset},
+        {"$limit": limit},
+    ]
+    rows = list(songs_col.aggregate(pipeline, allowDiskUse=True))
+    curated = {a["artist_name"]: a for a in artists_col.find({}, {"_id": 0})}
+    result = []
+    for r in rows:
+        name = r["_id"]
+        info = curated.get(name, {})
+        result.append({
+            "artist_name": name,
+            "song_count": r["song_count"],
+            "genres": info.get("genres", []),
+            "country": info.get("country"),
+        })
+    return result
 
 
 @app.get("/api/search")
@@ -248,16 +316,64 @@ def similar_to_song(song_id: str, top_k: int = 10):
         output_fields=["mongo_id", "chunk_index", "artist", "title", "chunk_text"],
     )
     best = aggregate_hits(results, exclude_mongo_id=song_id)
-    return {"reference": serialize_song(doc), "similar": rank(best, top_k)}
+    lyrics = reconstruct_lyrics(get_song_chunks(milvus_client, song_id))
+    return {"reference": serialize_song(doc), "lyrics": lyrics, "similar": rank(best, top_k)}
 
 
-PIPELINE_STEPS = [
-    "merge_csv.py",
-    "import_mongo.py",
-    "embed_lyrics_milvus.py",
-    "enrich_artists_musicbrainz.py",
-    "import_genius_dataset.py",
+PIPELINE_STEP_META = [
+    {
+        "name": "merge_csv.py",
+        "label": "1. CSV zusammenfuehren",
+        "group": "Basis-Pipeline (von Null aufbauen)",
+        "description": "songs.csv + 21 Kuenstler-CSVs zu merged.csv mergen. Nur noetig bei geaenderten Rohdaten.",
+        "destructive": False,
+    },
+    {
+        "name": "import_mongo.py",
+        "label": "2. Metadaten nach MongoDB",
+        "group": "Basis-Pipeline (von Null aufbauen)",
+        "description": "Importiert merged.csv nach MongoDB.",
+        "destructive": True,
+    },
+    {
+        "name": "embed_lyrics_milvus.py",
+        "label": "3. Lyrics embedden (21 Kuenstler)",
+        "group": "Basis-Pipeline (von Null aufbauen)",
+        "description": "Embedded die ~6.177 Songs der 21 Kuenstler nach Milvus.",
+        "destructive": True,
+    },
+    {
+        "name": "enrich_artists_musicbrainz.py",
+        "label": "4. Genres von MusicBrainz",
+        "group": "Basis-Pipeline (von Null aufbauen)",
+        "description": "Holt Genre/Land fuer die 21 Kuenstler. Unabhaengig, jederzeit sicher.",
+        "destructive": False,
+    },
+    {
+        "name": "import_genius_dataset.py",
+        "label": "5. Genius lokal (Zufallsstichprobe)",
+        "group": "Genius-Datensatz (gross, additiv)",
+        "description": "Lokale Alternative zum Kaggle-Lauf: Zufallsstichprobe aus Genius, embedded auf dieser Maschine (GPU/CPU-Budget). Muss nach Schritt 2+3 laufen.",
+        "destructive": False,
+    },
+    {
+        "name": "kaggle_start_run.py",
+        "label": "6. Kaggle-GPU-Lauf starten",
+        "group": "Genius-Datensatz ueber Kaggle (empfohlen)",
+        "description": "Exportiert MSD-Songs ohne Lyrics + Dedup-Keys, laedt hoch, stoesst den Kaggle-Kernel an. Dauert selbst nur Minuten -- der GPU-Lauf laeuft danach unabhaengig auf Kaggle (bis zu 8 Std.). Muss nach Schritt 2+3 laufen.",
+        "destructive": False,
+    },
+    {
+        "name": "kaggle_fetch_results.py",
+        "label": "7. Kaggle-Ergebnisse abholen",
+        "group": "Genius-Datensatz ueber Kaggle (empfohlen)",
+        "description": "Separater, SPAETERER Schritt -- prueft ob der Kaggle-Kernel fertig ist, importiert dann automatisch. Meldet nur \"noch nicht fertig\", falls der Lauf noch aktiv ist (kein Fehler). Laeuft auch automatisch alle 30 Min. per Windows-Taskplaner.",
+        "destructive": False,
+    },
 ]
+PIPELINE_STEPS = [step["name"] for step in PIPELINE_STEP_META]
+
+KAGGLE_KERNEL_SLUG = "fbutter/lyricssimilarity-genius-embed"
 
 pipeline_state = {
     "status": "idle",  # idle | running | success | failed | stopped
@@ -298,21 +414,35 @@ def run_pipeline(selected_steps=None):
         pipeline_state["steps"][i]["status"] = "running"
         script_path = os.path.join(SCRIPTS_DIR, script_name)
 
-        process = subprocess.Popen(
-            [sys.executable, script_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-        current_process = process
-        log_lines = []
-        for line in process.stdout:
-            log_lines.append(line.rstrip())
-            pipeline_state["steps"][i]["log"] = "\n".join(log_lines[-300:])
-        process.wait()
-        current_process = None
+        try:
+            process = subprocess.Popen(
+                [sys.executable, script_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+            )
+            current_process = process
+            log_lines = []
+            for line in process.stdout:
+                log_lines.append(line.rstrip())
+                pipeline_state["steps"][i]["log"] = "\n".join(log_lines[-300:])
+            process.wait()
+            current_process = None
+        except Exception as e:
+            # Ohne dieses Auffangnetz stirbt der Hintergrund-Thread hier stillschweigend --
+            # pipeline_state bliebe fuer immer bei "running" haengen, ohne dass irgendwo ein
+            # Fehler sichtbar wird (z.B. durch einen UnicodeDecodeError beim Lesen von stdout,
+            # falls die Konsole des Elternprozesses nicht UTF-8 ist).
+            current_process = None
+            pipeline_state["steps"][i]["status"] = "failed"
+            pipeline_state["steps"][i]["log"] += f"\n[Interner Fehler beim Ausfuehren: {e}]"
+            pipeline_state["status"] = "failed"
+            pipeline_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return
 
         if stop_requested.is_set():
             pipeline_state["steps"][i]["status"] = "cancelled"
@@ -360,6 +490,43 @@ def stop_pipeline():
 @app.get("/api/pipeline/status")
 def get_pipeline_status():
     return pipeline_state
+
+
+@app.get("/api/pipeline/meta")
+def get_pipeline_meta():
+    return PIPELINE_STEP_META
+
+
+def _fetch_kaggle_status():
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    api = KaggleApi()
+    api.authenticate()
+    response = api.kernels_status(KAGGLE_KERNEL_SLUG)
+    return str(response.status)  # z.B. "RUNNING" / "COMPLETE" / "ERROR"
+
+
+@app.get("/api/kaggle/status")
+def get_kaggle_status():
+    """Fragt den echten Kaggle-Kernel-Status direkt live ab (nicht unseren lokalen Pipeline-Status --
+    der Kaggle-GPU-Lauf selbst laeuft ja unabhaengig von unserem Server). Die Kaggle-API/-CLI ist in
+    dieser Session mehrfach ohne Antwort haengengeblieben -- deshalb mit hartem Timeout in einem
+    Extra-Thread, damit ein haengender Aufruf nicht das ganze Frontend blockiert."""
+    import concurrent.futures
+
+    # Kein "with" hier: der Context-Manager wuerde beim Verlassen auf den Thread warten und damit
+    # den Timeout wirkungslos machen, falls der Aufruf tatsaechlich haengt.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_fetch_kaggle_status)
+        status = future.result(timeout=15)
+        return {"slug": KAGGLE_KERNEL_SLUG, "status": status}
+    except concurrent.futures.TimeoutError:
+        return {"slug": KAGGLE_KERNEL_SLUG, "status": "unknown", "error": "Zeitlimit beim Abfragen erreicht"}
+    except Exception as e:
+        return {"slug": KAGGLE_KERNEL_SLUG, "status": "unknown", "error": str(e)}
+    finally:
+        executor.shutdown(wait=False)
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

@@ -1,0 +1,17 @@
+{
+  "id": "fbutter/lyricssimilarity-genius-embed-test",
+  "title": "lyricssimilarity-genius-embed-test",
+  "code_file": "genius_embed_kernel_test.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "carlosgdcj/genius-song-lyrics-with-language-information",
+    "fbutter/lyricssimilarity-sync-test"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

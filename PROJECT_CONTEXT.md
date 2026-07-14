@@ -319,6 +319,784 @@ verifiziert durch mehrere gezielte curl-Tests mit Original-Chunk-Text, User-Form
   (siehe Claude-Memory `feedback_dont_run_long_processes`) — fuer diesen konkreten Fix-Vorgang aber explizit
   eine Ausnahme gemacht ("mach du das doch bitte... ich will dass du kein mal nach Erlaubnis fragst").
 
+### Stufe 9: Pipeline-UI (Start/Stop/Einzelschritt-Auswahl)
+
+Der Nutzer wollte die komplette Datenbank-Pipeline auch aus der Web-UI heraus steuern koennen,
+nicht nur per CLI. Umgesetzt in `app/main.py` + `app/static/index.html`, neuer Tab "Pipeline":
+
+- **Backend:** `POST /api/pipeline/start` (optional mit `{"steps": [...]}` im Body, sonst alle),
+  `POST /api/pipeline/stop`, `GET /api/pipeline/status`. Jeder Pipeline-Schritt laeuft als eigener
+  Subprozess (`subprocess.Popen`, `PYTHONUNBUFFERED=1` gegen das bekannte Output-Puffer-Problem) in
+  einem Hintergrund-Thread, sequenziell nacheinander. Ein `stop_requested`-Event + Referenz auf den
+  aktuell laufenden Prozess erlauben sauberes Abbrechen mitten im Lauf.
+- **Wichtig fuer die Reihenfolge:** `import_mongo.py` und `embed_lyrics_milvus.py` droppen ihre
+  Ziel-Collections komplett und bauen sie neu auf. Alle additiven Schritte (die in bestehende
+  Collections nur einfuegen, z.B. der Genius-Import) muessen deshalb zwingend NACH diesen beiden
+  laufen, sonst werden ihre Daten beim naechsten Drop-and-Rebuild wieder geloescht.
+- **Frontend:** Checkboxen pro Schritt (nicht nur "alles starten"), Live-Log-Anzeige mit 2s-Polling,
+  Bestaetigungsdialog vor dem Start (destruktive/lange Aktion).
+
+### Stufe 10: Genius-Lyrics-Datensatz — Skalierung, Benchmark, erster Ansatz
+
+Ausgangsproblem: nur 6.177 von 1.005.731 MSD-Songs haben Lyrics (siehe Abschnitt 3/7). Nutzer wollte
+mehr Lyrics fuer den Big-Data-Aspekt des Moduls sammeln. **Prof hat das urheberrechtliche Bedenken als
+nicht kritisch eingestuft, da nicht deployed wird** — das nimmt Druck von der in Stufe 7/Abschnitt 7
+diskutierten Copyright-Frage.
+
+- **Datenquelle:** Kaggle-Dataset `carlosgdcj/genius-song-lyrics-with-language-information`
+  (`song_lyrics.csv`, manuell heruntergeladen und in `csv/` abgelegt, 9,07 GB, gitignored).
+  Spalten: `title, tag, artist, year, views, features, lyrics, id, language_cld3, language_ft, language`.
+  **Echte Analyse ergab:** 5.134.856 Zeilen gesamt, davon 3.374.198 Englisch (66%). Genres (`tag`):
+  pop 2.138.587, rap 1.724.816, rock 793.220, r&b 196.462, misc 181.455, country 100.316 (deckt exakt
+  die Gesamtmenge ab).
+- **Durchsatz-Benchmark (echt gemessen, nicht geschaetzt):** 5.000 englische Songs -> 77.960 Chunks,
+  2,31 Songs/s auf der lokalen CPU (Modell-Ladezeit 72s separat). Hochgerechnet: alle 3,37 Mio.
+  englischen Songs auf CPU ~17 Tage. Installiertes PyTorch ist **CPU-only** (`2.12.1+cpu`), keine
+  GPU-Nutzung ohne CUDA-Neuinstallation moeglich. Mit der GTX 1070 des Nutzers (Pascal, keine
+  Tensor-Cores) geschaetzt ~8-10x Speedup -> ~1,7-2 Tage fuer alle englischen Songs.
+- **Erster Ansatz (noch vorhanden, aber durch Stufe 11 ueberholt):** `scripts/import_genius_dataset.py`
+  — erkennt automatisch GPU via `torch.cuda.is_available()`. Mit GPU: importiert alle englischen Songs.
+  Ohne GPU: kalibriert echten Durchsatz auf 200 Beispiel-Songs, berechnet daraus die maximale
+  Zielgroesse fuer eine Stunde Laufzeit, zieht dann per **Reservoir-Sampling** (Ein-Pass-Algorithmus,
+  Algorithmus R) eine echte Zufallsstichprobe ueber den kompletten englischen Datensatz -- verteilt
+  sich dadurch automatisch proportional ueber alle Kuenstler, ohne die 9GB-Datei komplett im Speicher
+  zu halten. War als Pipeline-Schritt eingebunden (Stufe 9), bleibt als lokale/GPU-freie Option
+  bestehen, wird aber fuer den eigentlichen Massenimport durch Stufe 11 ersetzt.
+
+### Stufe 11: Kaggle-GPU-Automatisierung (kostenlose Cloud-Compute statt eigener Hardware)
+
+Kurskorrektur gegenueber Stufe 10: der Nutzer wollte **kostenlose Cloud-GPU-Rechenleistung** nutzen
+(eigene GTX 1070 zu schwach/nicht immer verfuegbar; sollte auch vom Laptop aus anstossbar sein, ohne
+dass der Laptop waehrend der Stunden dauernden Rechenzeit durchgehend an bleiben muss) und **explizit
+die volle Automatisierung** statt der manuellen Kaggle-Notebook-Bedienung (siehe Diskussion in
+Abschnitt 7/Stufe 11-Kontext: Kaggle bietet eine echte Kernel-API, die das erlaubt).
+
+- **Warum Kaggle statt Google Colab:** der Genius-Datensatz ist selbst ein Kaggle-Dataset -- in einem
+  Kaggle-Notebook als Input angehaengt, ganz ohne die 9GB hoch-/runterzuladen. Kaggle gibt 30 Std./Woche
+  kostenlose GPU-Zeit (T4/P100).
+- **Bewusst KEIN Tunnel (Tailscale/ngrok) zur lokalen DB:** waere ein echtes Sicherheitsrisiko, da
+  MongoDB/Milvus hier ohne Authentifizierung laufen. Stattdessen: **kleine Dateien rein, grosse
+  Ergebnis-Dateien raus** -- keine Live-Verbindung zwischen Kaggle und der lokalen Maschine noetig.
+- **Architektur (3 Teile):**
+  1. `scripts/export_genius_sync_files.py` -- exportiert lokal zwei kleine Parquet-Dateien: alle
+     MSD-Songs ohne Lyrics (Kuenstler/Titel normalisiert + Mongo-ID) und bereits verarbeitete
+     Genius-`id`s (fuer Resumability). Getestet: 999.731 MSD-Songs ohne Lyrics gefunden.
+  2. `scripts/kaggle_kernel/genius_embed_kernel.py` -- laeuft AUF Kaggle (kein lokaler Code!). **Zwei
+     Passes:** Pass 1 embedded ausschliesslich Genius-Songs, die per Kuenstler+Titel zu einem
+     MSD-Song ohne Lyrics passen (das ist die vom Nutzer gewuenschte "erste Million" -- real wird die
+     Trefferzahl niedriger als 1 Mio. sein, das ist eine Obergrenze, keine Garantie). Erst wenn Pass 1
+     durch ist (oder das interne 8h-Zeitlimit greift), startet Pass 2 fuer weitere, neue Songs ("der
+     Rest" bei weiteren Durchlaeufen). Bereits verarbeitete Genius-`id`s werden uebersprungen, macht
+     einen Re-Run automatisch resumable. Schreibt Ergebnis-Batches als Parquet nach `/kaggle/working/`.
+  3. `scripts/kaggle_start_run.py` (Export + Sync-Dataset hochladen + Kernel per `kaggle kernels push`
+     anstossen -- dauert Sekunden, danach kann der Rechner aus bleiben, der Kernel laeuft unabhaengig
+     auf Kaggles Servern) und `scripts/kaggle_fetch_results.py` (prueft Kernel-Status, laedt bei
+     Fertigstellung die Ergebnisse herunter, importiert nach Mongo -- Update bei MSD-Treffern, Insert
+     bei neuen Songs -- und Milvus, aktualisiert die Progress-Tracking-Collection
+     `genius_import_progress`). **Bewusst getrennt statt eines durchgehenden Prozesses**, der Stunden
+     lang auf Fertigstellung wartet -- das wuerde den "Laptop kann aus bleiben"-Wunsch unterlaufen.
+  Beide neue Schritte sind in die Pipeline-UI (Stufe 9) eingehaengt.
+- **Kaggle-Auth-Fallstrick (fuer kuenftige Sessions wichtig):** der Nutzer hatte einen neueren,
+  scope-begrenzten Kaggle-Token (Praefix `KGAT_`). Das klassische `~/.kaggle/kaggle.json` mit
+  `{"username":..., "key":...}` funktionierte NICHT fuer die Kernel-API (nur fuer Datasets, mit
+  irrefuehrend "erfolgreichem" leeren Ergebnis). Die korrekte Methode fuer diesen Token-Typ: Datei
+  `~/.kaggle/access_token` mit NUR dem rohen Token (keine JSON-Struktur), oder Umgebungsvariable
+  `KAGGLE_API_TOKEN`. Nachzulesen im Quellcode von `kaggle/api/kaggle_api_extended.py`
+  (`_authenticate_with_access_token`). CLI-Version war `Kaggle CLI 2.2.3`.
+- **Sicherheitshinweis:** der Nutzer hat den Kaggle-Token im Klartext im Chat gepostet. Ihm wurde
+  empfohlen, den Token auf kaggle.com/settings/api zu widerrufen und neu zu erstellen.
+
+### Stufe 12: End-to-End-Testlauf der Kaggle-Automatisierung — mehrere Bugs gefunden und gefixt
+
+Ein kleiner Test-Kernel (`scripts/kaggle_kernel_test/`, hartes Limit 100 Songs/10 Min., eigenes
+Test-Dataset `fbutter/lyricssimilarity-sync-test`) wurde gebaut, um den kompletten Kreislauf zu
+verifizieren, bevor der echte (potenziell stundenlange) Lauf gestartet wird. Brauchte 5
+Kernel-Versionen bis zum Erfolg -- alle Fixes wurden in den echten Kernel (`scripts/kaggle_kernel/`)
+zurueckuebertragen:
+
+1. **`kaggle datasets create -p <ordner>` mit relativem Unix-Style-Pfad schlaegt auf Windows fehl**
+   (interner Pfad-Mangling-Bug dieser CLI-Version, mischt `\` und `/`). Fix: immer absolute
+   Windows-Pfade verwenden.
+2. **Metadaten-Datei fuer `datasets create` heisst `dataset-metadata.json` (Singular)**, nicht
+   `datasets-metadata.json` wie es die `--help`-Ausgabe suggeriert.
+3. **GPU-Inkompatibilitaet:** Kaggle wies eine Tesla P100 zu (CUDA capability sm_60), die vom
+   installierten PyTorch-Build nicht mehr unterstuetzt wird ("not compatible... supports sm_70+").
+   `torch.cuda.is_available()` meldet trotzdem `True` -- der Fehler faellt erst bei einer echten
+   CUDA-Operation auf. Fix: `detect_usable_gpu()` in beiden Kernel-Skripten testet aktiv mit einer
+   kleinen Tensor-Operation und faellt sauber auf CPU zurueck, statt zu crashen.
+4. **Falsche Annahme ueber die Kaggle-Mount-Struktur:** erwartet war `/kaggle/input/<dataset-slug>/`,
+   tatsaechlich ist es `/kaggle/input/datasets/<owner>/<dataset-slug>/` (neuere Konvention, nicht die
+   aus alten Kaggle-Docs bekannte). Per `os.listdir`-Diagnose im Kernel-Log gefunden. `GENIUS_CSV` und
+   `SYNC_DIR` in beiden Kernel-Skripten entsprechend korrigiert. Der echte Kernel hat jetzt zusaetzlich
+   einen Diagnose-Fallback (`debug_walk()`), der bei einem erneuten Pfadproblem automatisch die
+   Verzeichnisstruktur ins Log schreibt, statt blind zu crashen.
+5. **Windows-Encoding-Bug im `kaggle`-Paket selbst:** `kernels_output()` schreibt die Log-Datei ohne
+   explizites Encoding, faellt auf Windows auf `cp1252` zurueck und crasht bei Unicode-Zeichen (z.B.
+   Fortschrittsbalken-Symbole im Kernel-Log). Betrifft sowohl die CLI (`kaggle kernels output`) als
+   auch die Python-API (`KaggleApi().kernels_output()`). Fix: `PYTHONUTF8=1` muss VOR dem
+   Python-Interpreter-Start gesetzt sein. `os.execvpe()` dafuer verursacht einen **Segfault auf
+   Windows/Git-Bash** -- stattdessen wird in `kaggle_start_run.py`/`kaggle_fetch_results.py` ein
+   Kindprozess mit korrigierter Umgebung gestartet (`subprocess.run([sys.executable] + sys.argv,
+   env=...)`), falls die Variable noch nicht gesetzt ist.
+6. **`kaggle_fetch_results.py` nutzt jetzt die Python-API direkt** (`KaggleApi`) statt CLI-Subprozess-
+   Aufrufen -- robuster und vermeidet eine weitere Schicht moeglicher Encoding-Probleme. Freundliche
+   Fehlermeldung ergaenzt, falls der Kernel noch gar nicht existiert (403/Permission-Fehler).
+
+**Testergebnis (erfolgreich verifiziert):** 109 Songs, 1.835 Chunks, davon 9 echte MSD-Treffer
+(korrekte bestehende Mongo-ID uebernommen) und 100 neue Songs (kein MSD-Treffer, `mongo_id=None` im
+Rohergebnis, wird beim Import per neuer `ObjectId()` versehen). `chunk_text` und 384-dim
+`embedding`-Vektoren im Ergebnis sind inhaltlich plausibel.
+
+**Status:** Kompletter Kreislauf (Push -> GPU-Verarbeitung -> Status-Check -> Fetch -> lokale
+Parquet-Analyse) ist verifiziert.
+
+### Stufe 13: Import-Test real durchgefuehrt, Deduplizierung ergaenzt, Mount-Pfad-Inkonsistenz gefunden
+
+- **Import-Pfad real verifiziert:** die 109 Testsongs wurden tatsaechlich mit `import_results()` nach
+  Mongo/Milvus importiert (9 MSD-Treffer korrekt als Update auf bestehende Docs, 100 neue Songs als
+  Insert mit frischer `ObjectId()`). Stichprobe "Amber Pacific - Forever" ueber die echte Such-API
+  (`/api/search`) erfolgreich wiedergefunden -- kompletter Kreislauf bis in die App verifiziert.
+- **Deduplizierung ergaenzt** (Nutzerfrage: warum embedden wir die 21 Kuenstler separat -- Antwort:
+  als geprueftes Referenzkorpus/Ground-Truth sinnvoll, aber ohne Dedup entstehen Fast-Duplikate, wenn
+  Genius dieselben Songs nochmal liefert). `scripts/export_genius_sync_files.py` exportiert jetzt
+  zusaetzlich `existing_keys.parquet` (Kuenstler+Titel-Keys aller bereits embedded 21-Kuenstler-Songs,
+  erkannt an `lyric_embedded: True` UND `source` NICHT `genius_dataset`/`genius_dataset_matched`).
+  Der Kernel ueberspringt Genius-Zeilen, deren normalisierter Key dort vorkommt (markiert sie trotzdem
+  als "verarbeitet", damit sie bei kuenftigen Laeufen nicht erneut gepruft werden). Ergebnis beim
+  ersten Export: 5.981 vorhandene Songs zum Ausschliessen (ggue. 6.177 embedded insgesamt -- kleine
+  Diskrepanz von 196 nicht weiter untersucht, vermutlich Duplikat-Keys durch `drop_duplicates()`).
+- **Kritischer Bug beim echten (nicht-Test-)Lauf gefunden:** `kaggle_start_run.py` hatte zwei Bugs
+  (Metadaten-Datei-Name `datasets-metadata.json` statt `dataset-metadata.json` nie im Skript selbst
+  gefixt, nur manuell beim Testen; `dataset_exists()`-Check war ein Substring-Vergleich, der
+  `lyricssimilarity-sync-test` faelschlich als Treffer fuer `lyricssimilarity-sync` zaehlte). Beide
+  gefixt (exakter Ref-Vergleich pro Zeile statt `in`-Substring-Check).
+- **`kaggle datasets create`/`version` kann laenger haengen bleiben, ohne zu antworten**, wenn die
+  hochgeladene Datei deutlich groesser ist als im Testlauf (20MB vs. 3,7KB) -- der Kindprozess zeigt
+  dabei 0% CPU-Auslastung (wartet auf eine Server-Antwort, die nicht kommt). Bisher kein Fix dafuer
+  gefunden, nur beobachtet: ein manueller Direkt-Aufruf mit `timeout` (statt ueber die Pipeline-API,
+  die selbst keinen Timeout hat) funktionierte beim zweiten Versuch sauber. **Vorsicht beim Killen
+  eines haengenden `current_process` per `/api/pipeline/stop`:** `terminate()` beendet nur den direkten
+  Kindprozess, nicht dessen eigene Kindprozesse (z.B. den von `kaggle_start_run.py` gestarteten
+  `kaggle`-CLI-Unterprozess) -- ein zusaetzliches `taskkill //PID <id> //F` auf den verwaisten
+  Enkelprozess war noetig. Dabei ist einmal der **komplette uvicorn-Server abgestuerzt** (Ursache nicht
+  eindeutig geklaert, vermutlich ein Broken-Pipe-Effekt beim harten Beenden waehrend der Server aus dem
+  Subprozess-stdout liest) -- Server-Neustart hat das Problem behoben, aber Vorsicht ist geboten.
+- **Kaggle mountet Dataset-Inputs nicht konsistent:** im Testlauf lag alles unter
+  `/kaggle/input/datasets/<owner>/<slug>/`, im ersten echten Lauf lag das EIGENE Dataset
+  (`fbutter/lyricssimilarity-sync`) direkt unter `/kaggle/input/lyricssimilarity-sync/`, waehrend das
+  fremde Genius-Dataset weiterhin unter `/kaggle/input/datasets/carlosgdcj/...` lag -- **zwischen zwei
+  Laeufen desselben Setups unterschiedlich**, kein verlaesslicher fester Pfad. **Fix:** der Kernel
+  sucht die benoetigten Dateien jetzt zur Laufzeit dynamisch (`find_dir_containing()`, rekursiver
+  `os.walk` unter `/kaggle/input`) statt einen Pfad hart zu codieren. Dritter erfolgreicher Kernel-Push
+  (Version 3) mit diesem Fix laeuft (Stand: RUNNING).
+- **Nutzer-Praeferenz:** kein automatisches periodisches Nachfragen/Polling des Kaggle-Status mehr
+  (kostet Tokens) -- siehe Claude-Memory `feedback_no_periodic_polling`. Status-Checks nur noch auf
+  explizite Nachfrage, Selbstpruef-Anleitung (Kaggle-Webseite + CLI-Befehl) wurde dem Nutzer gegeben.
+
+### Stufe 14: Echter Massen-Import (134.334 Songs), Pagination-Bug, Task Scheduler, Pipeline-UI-Redesign
+
+Nach dem in Stufe 13 gestarteten dritten Kernel-Lauf (Version 3, mit dynamischer Pfadsuche) lief der
+Kernel ueber Nacht durch: laut Kaggle-eigenem Log **134.334 verarbeitete Songs (134.334 MSD-Treffer,
+766.976 Chunks), 4,67 Songs/s, 479,7 Minuten Laufzeit**. Beim Abholen der Ergebnisse ueber
+`kaggle_fetch_results.py` gab es aber zunaechst grosse Diskrepanzen zur tatsaechlich importierten Menge
+(erst 3.974, dann 34.535 Songs gefunden -- weit unter den 134.334 aus dem Kaggle-Log).
+
+- **Ursache (schwerwiegender Bug):** `KaggleApi.kernels_output()` ist **paginiert mit Standard-`page_size=20`**
+  und gibt bei vielen Output-Dateien (unser Kernel schreibt alle ~5.000 Chunk-Zeilen eine neue
+  `genius_result_NNNN.parquet`-Datei) nur die erste Seite zurueck -- **ohne Fehler oder Warnung**, die
+  restlichen Dateien wurden beim Download stillschweigend ignoriert. Gefunden durch
+  `inspect.signature(api.kernels_output)`, die den Default-Parameter offenlegte.
+- **Fix:** `download_output()` in `scripts/kaggle_fetch_results.py` paginiert jetzt explizit ueber
+  `page_token`/`next_token` in einer Schleife (`page_size=100`), bis keine weitere Seite mehr existiert.
+  Nach dem Fix wurden alle fehlenden Ergebnis-Dateien nachgeladen und importiert.
+- **Import-Ergebnis nach Fix (real verifiziert):** **134.334 neue/aktualisierte Songs, 766.976 neue Chunks**
+  in MongoDB/Milvus. Das ist der bislang groesste Einzel-Import der gesamten Pipeline (mehr als das
+  20-fache der urspruenglichen 6.177 Songs aus Stufe 3).
+- **`check_status()` zusaetzlich robuster gemacht:** `str(status)` (das ganze Response-Objekt) lieferte
+  teils JSON-aehnliche Strings, teils Enum-Repr-Strings (`"KernelWorkerStatus.COMPLETE"`) -- inkonsistent
+  je nach API-Antwortform. Fix: explizit `str(status.status)` (das Attribut, nicht das ganze Objekt)
+  verwenden. Selbes Muster war auch im neuen Backend-Endpoint `/api/kaggle/status` noetig (s.u.).
+- **Windows Task Scheduler eingerichtet** fuer automatisches periodisches Abholen der Kaggle-Ergebnisse,
+  OHNE dass Claude selbst pollen muss (siehe Nutzer-Praeferenz `feedback_no_periodic_polling` aus Stufe 13):
+  ```
+  schtasks /create /tn "LyricsSimilarity-KaggleFetch" /tr "\"<venv>\python.exe\" \"<repo>\scripts\kaggle_fetch_results.py\"" /sc minute /mo 30 /f
+  ```
+  Laeuft alle 30 Minuten, Anmeldemodus "Nur interaktiv" (d.h. nur solange der Nutzer eingeloggt ist --
+  kein Vollzeit-Hintergrunddienst, aber ausreichend fuer die Nutzungsmuster hier). Skript selbst ist
+  bereits idempotent/sicher bei wiederholtem Aufruf (prueft Status, tut nichts falls Kernel noch nicht fertig).
+- **Pipeline-Frontend intuitiver gemacht** (Nutzerwunsch: "mach auch den frontend teil der Pipeline
+  intuitiver"). Vorher: nur eine flache Liste von Skript-Dateinamen als Checkboxen, ohne Erklaerung was
+  sie tun oder in welcher Reihenfolge/Gruppe sie gehoeren. Jetzt:
+  - **`PIPELINE_STEP_META`** (`app/main.py`): pro Schritt `label` (nummeriert, lesbar), `group`
+    (z.B. "Basis-Pipeline (von Null aufbauen)" vs. "Genius-Datensatz ueber Kaggle (empfohlen)"),
+    `description` (was der Schritt tut) und `destructive`-Flag (droppt/ueberschreibt er bestehende Daten?).
+    Neuer Endpoint `GET /api/pipeline/meta` liefert das ans Frontend.
+  - **Frontend gruppiert die Checkboxen jetzt nach `group`**, zeigt Label + Beschreibung pro Schritt und
+    eine "⚠ ueberschreibt Daten"-Warnung bei destruktiven Schritten -- macht die in Stufe 9 dokumentierte
+    Reihenfolge-Regel (additive Genius-Schritte muessen NACH den destruktiven Basis-Schritten laufen)
+    fuer den Nutzer direkt in der UI sichtbar statt nur in der Doku.
+  - **Live-Kaggle-Status-Banner:** neuer Endpoint `GET /api/kaggle/status` (fragt `kernels_status()` mit
+    15s-Timeout in einem eigenen Thread ab, damit ein haengender Kaggle-API-Call nicht den ganzen
+    FastAPI-Worker blockiert). Frontend zeigt den Status (laeuft/fertig/Fehler/wartet/noch nicht
+    gestartet/unbekannt) als farbiges Banner im Pipeline-Tab, aktualisiert per **client-seitigem**
+    30-Sekunden-`setInterval`, nur solange der Pipeline-Tab aktiv ist (kein Claude-seitiges Polling,
+    also kein Widerspruch zur Nutzer-Praeferenz aus Stufe 13 -- der Browser fragt den eigenen lokalen
+    Server, nicht Claude die Kaggle-API).
+  - **Bug beim Status-Abgleich gefunden und gefixt:** `str(response.status)` liefert je nach Backend-Pfad
+    entweder `"COMPLETE"` oder `"KernelWorkerStatus.COMPLETE"` (Enum-Repr) -- ein exakter
+    Dictionary-Key-Lookup im Frontend haette bei letzterem Format keinen Treffer gefunden und immer
+    "unbekannt" angezeigt. Fix: Substring-Suche (`lower.includes(key)`) statt exaktem Key-Vergleich in
+    `loadKaggleStatus()`.
+  - Verifiziert per `curl` gegen den neu gestarteten Server: `/api/kaggle/status` liefert
+    `{"slug": "...", "status": "KernelWorkerStatus.COMPLETE"}`, `/api/pipeline/meta` liefert die
+    gruppierten Metadaten korrekt. JS-Syntax per `node --check` validiert, `main.py` per `py_compile`.
+
+### Stufe 15: CSV-Filter-Overhead im Kaggle-Kernel optimiert (Vektorisierung)
+
+Anlass: Nutzerfrage, ob wirklich nur das GPU-Embedding der Flaschenhals ist, plus Hinweis aus der
+Kaggle-UI ("Turning on GPU T4 x2 will reduce the number of CPUs available") -- da unser Engpass
+CPU-seitig lag (siehe Analyse unten), macht weniger CPU-Kapazitaet bei aktivierter GPU das Problem
+schlimmer, nicht irrelevant.
+
+- **Analyse:** `process_stream()` in `scripts/kaggle_kernel/genius_embed_kernel.py` wandelte bisher
+  ALLE englischen Zeilen (3,37 Mio.) per `to_dict("records")` (bekannt langsame Pandas-Operation) in
+  Python-Dicts um und normalisierte Kuenstler/Titel (`normalize_str()`, Unicode-NFKD) **pro Zeile in
+  reinem Python**, bevor ueberhaupt geprueft wurde, ob die Zeile zum aktuellen Pass gehoert (Pass 1:
+  MSD-Treffer). Das GPU-Embedding selbst (`model.encode(..., batch_size=256)`) war dagegen schon
+  sauber gebatcht. Die gemessenen 4,67 Songs/s im echten Lauf (Stufe 14) passen eher zu einem
+  CPU-gebundenen als einem GPU-gebundenen Prozess.
+- **Fix:** `process_stream()` filtert jetzt vektorisiert auf dem ganzen Pandas-DataFrame (Sprache,
+  bereits-verarbeitete IDs via `~chunk["id"].isin(...)`), BEVOR einzelne Zeilen zu Dicts werden.
+  Normalisierte (artist, title)-Keys werden nur einmal pro Kandidatenzeile berechnet und ueber ein
+  neues `_norm_key`-Feld an `process_batch()` durchgereicht (vorher wurde `normalize_str()` an zwei
+  Stellen redundant aufgerufen: einmal im alten `row_filter`, einmal nochmal in `process_batch()` fuer
+  den Dedup-Check gegen `existing_key_set`). `process_stream(row_filter, state)` (Lambda-Parameter)
+  wurde zu `process_stream(mode, state)` mit `mode="msd"`/`"all"` vereinfacht.
+- **Verifikation:**
+  1. Lokaler Logik-Test mit synthetischen Daten (6 Zeilen, Faelle: MSD-Treffer, kein Treffer,
+     falsche Sprache, Dedup-Treffer, leere Lyrics, Treffer mit Akzenten) -- Ergebnis exakt identisch
+     zur alten Logik (matched_msd, skipped_existing, processed, processed_id_set alle deckungsgleich).
+  2. Echter Benchmark auf den ersten 500.000 Zeilen der lokal vorhandenen 9GB-`song_lyrics.csv`
+     (nur Filter-Overhead gemessen, kein GPU-Embedding): **alt 46,7s vs. neu 34,1s, Faktor 1,37x**.
+     Moderater, aber realer und risikofreier Gewinn (Verhalten nachweislich unveraendert) -- der
+     verbleibende Zeitanteil steckt im inhaerenten Python-Unicode-Normalisieren pro Kandidatenzeile,
+     das sich ohne groessere Umbauten kaum weiter vektorisieren laesst.
+- **Nicht angefasst:** `scripts/kaggle_kernel_test/genius_embed_kernel_test.py` (die kleine
+  Test-Variante) ist inzwischen ohnehin veraltet (kein `find_dir_containing()`-Fix aus Stufe 12/13
+  uebernommen) und wurde nicht mit aktualisiert -- fuer einen erneuten Verifikations-Testlauf muesste
+  sie zuerst wieder auf den aktuellen Stand des echten Kernels gebracht werden.
+- **GPU-Typ-Empfehlung:** Kaggle weist den GPU-Typ (T4 x2 vs. P100) nicht per API waehlbar zu, nur
+  ueber die manuelle Kernel-Session-Einstellung auf der Webseite (Sidebar "Accelerator"). **T4 x2
+  empfohlen statt P100** -- P100 hat in Stufe 12 schon einen echten Kompatibilitaetsfehler verursacht
+  (sm_60 nicht mehr unterstuetzt vom installierten PyTorch-Build, faellt auf CPU zurueck), T4 (Turing,
+  sm_75) ist voll kompatibel und hat zusaetzlich Tensor Cores fuer schnelleres Embedding.
+
+### Stufe 16: Pipeline-Status blieb bei "running" haengen (echter Bug, gefixt)
+
+Beim Start des naechsten Kaggle-Laufs (Fortsetzung von Pass 1, Rest der ~787.000 verbleibenden
+moeglichen MSD-Treffer) ueber das Frontend blieb die Pipeline-Status-Anzeige fuer den Schritt
+"6. Kaggle-GPU-Lauf starten" dauerhaft bei `"status": "running"` haengen, mit einem unvollstaendigen
+Log (endete nach "Upload successful: processed_genius_ids.parquet", die Zeilen "3/3: Stosse
+Kaggle-Kernel an ..." und "Fertig." fehlten komplett) -- obwohl der zugehoerige lokale Python-Prozess
+laut Prozessliste (`Get-CimInstance Win32_Process`) bereits gar nicht mehr existierte UND der Kernel
+laut direkter Kaggle-API-Abfrage (`kernels status`) tatsaechlich erfolgreich auf `RUNNING` gewechselt
+war -- der Kernel-Push hatte also geklappt, nur unsere lokale Status-Anzeige nicht.
+
+- **Ursache (rekonstruiert, nicht 100% mit Log belegt, aber alle Symptome passen):**
+  `run_pipeline()` in `app/main.py` liest den Subprozess-Output per `subprocess.Popen(..., text=True,
+  bufsize=1, ...)` **ohne explizites `encoding=`** -- Python faellt dann auf die
+  Locale-Standard-Kodierung des LESENDEN Prozesses zurueck (hier: der uvicorn-Serverprozess selbst,
+  unter Windows i.d.R. `cp1252`), unabhaengig vom `PYTHONUTF8=1`, das nur im Kind-Prozess-Environment
+  gesetzt wird. Enthaelt die Ausgabe von `kaggle kernels push` (oder einer anderen CLI-Ausgabe) ein
+  Zeichen, das sich nicht nach `cp1252` dekodieren laesst, wirft `for line in process.stdout:` einen
+  `UnicodeDecodeError` -- und weil dieser Hintergrund-Thread (`threading.Thread(..., daemon=True)`)
+  keinerlei Exception-Handling hatte, stirbt der Thread lautlos. `pipeline_state` wird nie mehr
+  aktualisiert und bleibt fuer immer bei `"running"` stehen, obwohl der eigentliche Subprozess (und
+  ggf. sogar die eigentliche Aktion, hier der Kernel-Push) schon lange durch ist.
+- **Fix:** `subprocess.Popen(...)` bekommt jetzt explizit `encoding="utf-8", errors="replace"` --
+  kann also nie mehr an einem einzelnen unerwarteten Zeichen crashen. Zusaetzlich der komplette
+  Block in `try/except Exception` gepackt: bei einem unerwarteten Fehler wird der Schritt jetzt als
+  `"failed"` markiert (inkl. Fehlermeldung im Log) statt den Thread stillschweigend sterben zu lassen
+  -- verhindert kuenftig JEDE Art von "haengt fuer immer bei running"-Symptom, nicht nur dieses eine.
+- **Wichtig zu wissen (kein Bug, aber leicht verwechselbar):** die Meldung `"Fertig."` in
+  `kaggle_start_run.py` bezieht sich NUR auf "Kernel wurde erfolgreich gestartet", NICHT auf
+  "Ergebnisse sind importiert" -- das ist absichtlich so (siehe Stufe 11), der eigentliche Import
+  passiert separat und viel spaeter in `kaggle_fetch_results.py`, sobald der (potenziell 8h lange)
+  GPU-Lauf auf Kaggle selbst fertig ist.
+- **Kaggle-API liefert keine Zwischen-Logs waehrend ein Kernel noch `RUNNING` ist** (getestet:
+  `kernels_output()` mitten im Lauf aufgerufen -> leeres Ergebnis, kein Fehler). Das ist eine
+  Kaggle-API-Einschraenkung, kein Problem unsererseits -- Logs sind erst nach `COMPLETE` (oder
+  eventuell verzoegert auf der Kaggle-Webseite selbst) abrufbar.
+- **Verifiziert:** Server neu gestartet, `/api/pipeline/status` zeigt wieder sauber `"idle"`, der
+  laufende Kaggle-Kernel-Lauf selbst (unabhaengig vom lokalen Server) laeuft unbeeinflusst weiter
+  (per `kernels status` bestaetigt: weiterhin `RUNNING`, sowohl vor als auch nach dem Server-Neustart).
+
+### Stufe 17: Doppel-Import-Luecke bei wiederholtem Abholen gefunden und gefixt
+
+Nutzerfrage: was passiert, wenn man einmal manuell importiert (Schritt 7) UND kurz danach der
+automatische 30-Min.-Task denselben (immer noch als `COMPLETE` gemeldeten) Kernel nochmal abholt --
+importiert das dann doppelt?
+
+- **Antwort war: teilweise ja, echter Bug.** Kaggle behaelt fertige Ergebnis-Dateien serverseitig,
+  auch nachdem sie einmal heruntergeladen wurden -- `kernels_output()` liefert bei jedem Aufruf
+  erneut ALLE aktuell verfuegbaren Dateien, unabhaengig davon, ob wir sie schon mal hatten. Lokal
+  werden verarbeitete Parquet-Dateien nach dem Import geloescht (`os.remove(path)`), das verhindert
+  aber nur einen Doppel-Import INNERHALB eines Laufs, nicht einen komplett neuen Skript-Aufruf, der
+  dieselben Dateien einfach erneut von Kaggle herunterlaedt.
+  - **MSD-Treffer sind unkritisch:** `mongo_col.update_one({"_id": object_id}, ...)` auf eine feste,
+    bereits bekannte `_id` ist idempotent -- zweimal ausfuehren aendert nichts.
+  - **Neue Songs (kein MSD-Treffer) waren NICHT sicher:** `object_id = ObjectId(); insert_one(...)`
+    erzeugt bei jedem Aufruf ein komplett neues Dokument mit zufaelliger `_id`, ohne vorher zu
+    pruefen, ob dieser Song (per `genius_id`) schon importiert wurde -- ein zweiter Abholvorgang
+    haette ein Duplikat-Dokument in Mongo UND doppelte Chunk-Vektoren in Milvus erzeugt.
+- **Fix in `scripts/kaggle_fetch_results.py` (`import_results()`):** vor der Verarbeitung wird
+  einmal die Menge aller bereits als "neuer Song" importierten `genius_id`s aus MongoDB geladen
+  (`source: "genius_dataset"`). Songs ohne MSD-Treffer, deren `genius_id` schon in dieser Menge
+  steht, werden jetzt uebersprungen (mit Zaehler `total_skipped_duplicates`, am Ende geloggt) statt
+  erneut per `insert_one()` eingefuegt zu werden.
+- **Verifiziert mit lokalem Test** (temporaere Mongo-Test-Collection, Fake-Milvus-Client, gleiche
+  Parquet-Datei zweimal "importiert"): erster Lauf legt 1 Dokument an, zweiter Lauf (simulierter
+  Re-Fetch) importiert 0 Songs und meldet "1 bereits importierte neue Songs ... uebersprungen" --
+  am Ende genau 1 Dokument in der DB, kein Duplikat.
+
+### Stufe 18: Dritter Kernel-Lauf komplett (CPU-Fallback, Pass 2 erstmals erreicht), Download-Resilienz-Fix, GPU-Typ-Vergleich
+
+- **Dritter Kernel-Lauf lief komplett auf CPU** (`GPU verfuegbar und nutzbar: False` im Log --
+  Kaggle wies wieder eine P100 zu, sm_60-Inkompatibilitaet wie in Stufe 12, `detect_usable_gpu()`
+  hat korrekt auf CPU umgeschaltet). Trotzdem lief er in ca. 481 Minuten komplett durch **und
+  erreichte zum ersten Mal ueberhaupt Pass 2** (Stufe 11/14 kamen nie ueber Pass 1 hinaus).
+  Ergebnis: 29.443 neue MSD-Treffer + 37.517 komplett neue Songs (kein MSD-Bezug) = 66.960 Songs,
+  164.961 (Pass 1) + weitere Chunks aus Pass 2.
+- **Empirischer Fund (fuer den Vortrag interessant):** die tatsaechliche Schnittmenge zwischen
+  MSD (Million Song Dataset) und dem oeffentlichen Genius-Lyrics-Datensatz ist ueberraschend klein
+  -- bisher insgesamt nur ~163.986 von urspruenglich bis zu ~922.000 moeglichen MSD-Songs ohne
+  Lyrics wurden im Genius-Datensatz gefunden (~17-18%). Bestaetigt dieselbe Beobachtung wie in
+  Stufe 1 (490 von 1.005.731 mit dem kleinen 21-Kuenstler-Korpus), nur jetzt am grossen Datensatz.
+- **Pass-2-Songs haben im Schnitt 2,6x so viele Chunks wie Pass-1-Songs** (5,69 vs. 14,67
+  Chunks/Song, per MongoDB-Aggregation verifiziert) -- erklaert die niedrigere Pass-2-Durchsatzrate
+  (Songs/s haengt an Chunk-Anzahl, nicht an Song-Anzahl). Kein Bug, Pass 2 nimmt unkuratierte
+  Genius-Eintraege (Mixtapes, lange Tracks), waehrend Pass 1 nur "normale" MSD-Songs matched.
+  Bewusst NICHT begrenzt/gekappt -- mehr Chunks = mehr inhaltliche Abdeckung, das ist gewollt.
+- **Kritischer Bug im Abhol-Skript gefunden: einzelne beschaedigte Parquet-Dateien (0 Bytes)
+  legten den KOMPLETTEN Import lahm.** Beim automatischen 30-Min.-Abholen (und bei zwei manuellen
+  Wiederholungsversuchen) kamen wiederholt, aber an JEWEILS ANDERER Stelle (Datei 0019, dann 0115,
+  dann 0088 in aufeinanderfolgenden Versuchen), einzelne 0-Byte-Dateien an -- vermutlich durch
+  Unterbrechungen waehrend des Downloads (z.B. Laptop-Ruhezustand mitten im ~20-minuetigen
+  Download). `pd.read_parquet()` auf einer solchen Datei wirft eine ungefangene Exception, die
+  bisher den GESAMTEN Import abbrach und ALLE NACHFOLGENDEN (eigentlich guten) Dateien
+  unverarbeitet liegen liess. **Fix:** `import_results()` in `scripts/kaggle_fetch_results.py`
+  faengt Lese-Fehler pro Datei jetzt ab, druckt eine Warnung, und macht mit der naechsten Datei
+  weiter -- betroffene Dateien werden NICHT geloescht, damit der naechste Aufruf sie automatisch
+  per `force=True`-Redownload neu holt (Selbstheilung). Mit synthetischem Test verifiziert (gute
+  Dateien vor UND nach einer kaputten werden weiterhin korrekt verarbeitet).
+- **Wichtige Erkenntnis zur Effizienz:** `download_output()` laedt bei JEDEM Aufruf ALLE Dateien
+  komplett neu (`force=True`, kein Resume) -- bei einem Fehlschlag mitten im Import muss der
+  gesamte Download (~20 Min. fuer ~126 Dateien a 14MB) erneut von vorne laufen, nicht nur die
+  fehlenden Dateien. Nicht behoben (Zeitdruck), aber dokumentiert als bekannte Ineffizienz.
+- **Verifiziert nach dem Fix:** MongoDB-Zahlen (`matched + new == progress-Collection`) blieben nach
+  mehreren Wiederholungsversuchen stabil bei 163.986 + 37.617 = 201.603, **0 doppelte `genius_id`s**
+  per Aggregation bestaetigt -- der Duplikat-Schutz aus Stufe 17 UND der neue Resilienz-Fix greifen
+  zusammen korrekt.
+- **GPU-Typ-Empfehlung bestaetigt:** T4 x2 (Turing, Tensor Cores, voll kompatibel) ist P100 (Pascal,
+  bereits zweimal inkompatibel aufgetreten) klar vorzuziehen -- Kaggle waehlt den Typ aber
+  automatisch, nicht per API steuerbar, nur ueber die manuelle Kernel-Session-Einstellung auf der
+  Webseite (nicht garantiert, dass das bei API-Pushes beruecksichtigt wird).
+- **Vierter Kernel-Lauf gestartet (Version 5), transienter Kaggle-Server-Fehler dabei aufgetreten:**
+  `kaggle datasets version` schlug einmal mit `400 Bad Request` bei
+  `CreateDatasetVersion` fehl (Dateien waren bereits hochgeladen, nur der abschliessende
+  Versions-Erstellen-Call wurde von Kaggles Server abgelehnt) -- beim direkten manuellen Retry
+  (exakt derselbe Befehl) hat es sofort geklappt, war also ein einmaliger, voruebergehender
+  Kaggle-Server-Haenger, kein reproduzierbarer Bug unsererseits. `kaggle kernels push` danach manuell
+  nachgeholt (Version 5 erfolgreich), Status per API auf `RUNNING` verifiziert.
+
+### Stufe 19: Kritischer Milvus-Duplikat-Bug gefunden und behoben (1,2 Mio. doppelte Vektoren)
+
+Nutzerfrage "hat der Import in Milvus geklappt?" fuehrte zu einem systematischen Abgleich
+Milvus-Zeilenzahl vs. MongoDB-`chunk_count`-Summe -- grosse Diskrepanz gefunden: Milvus hatte
+**2.756.037 Zeilen**, MongoDB erwartete nur **1.542.267**. Stichprobe an einem bekannten
+MSD-Treffer-Song bestaetigte: jeder `chunk_index` kam exakt **2x** vor.
+
+- **Ursache:** Der Duplikat-Schutz aus Stufe 17 deckte nur den Mongo-`insert_one()`-Fall (neue
+  Songs ohne MSD-Treffer) ab. Fuer MSD-Treffer ist `mongo_col.update_one()` zwar idempotent, aber
+  der direkt danach folgende Milvus-Insert war es NICHT -- bei jedem erneuten Verarbeiten
+  derselben Ergebnis-Datei (z.B. durch die wiederholten Fetch-Versuche in Stufe 18, ausgeloest
+  durch die beschaedigten Dateien) wurden die Chunks eines bereits importierten MSD-Treffers
+  jedes Mal erneut als komplett neue Zeilen in Milvus eingefuegt, ohne jegliche Pruefung.
+- **Fix:** `import_results()` in `scripts/kaggle_fetch_results.py` nutzt jetzt EINE einheitliche
+  Ausschluss-Menge (`already_processed_ids`, geladen aus der `genius_import_progress`-Collection,
+  die BEIDE Faelle -- Treffer und neue Songs -- abdeckt) und ueberspringt bereits verarbeitete
+  `genius_id`s komplett, VOR jeglichem Mongo- ODER Milvus-Schreibzugriff. Vorher wurde nur der
+  Mongo-Insert-Fall separat abgesichert (`already_imported_new_ids`), das war zu eng gefasst.
+- **Verifiziert mit synthetischem Test:** ein MSD-Treffer-Song wird beim zweiten Import-Aufruf
+  jetzt korrekt komplett uebersprungen (0 Songs, 0 Chunks, keine neuen Milvus-Zeilen) statt wie
+  vorher erneut alle Chunks einzufuegen.
+- **Bereinigung der bereits entstandenen Duplikate:** Einmaliges Aufraeum-Skript (per
+  `query_iterator`, da >16.384 Zeilen) gruppiert alle Zeilen nach `(mongo_id, chunk_index)` und
+  loescht alles ausser der ersten Zeile pro Gruppe. Ergebnis: **exakt 1.213.770 doppelte Zeilen
+  gefunden und geloescht** -- passt exakt zur vorher berechneten Diskrepanz (2.756.037 -
+  1.542.267 = 1.213.770). Nach Bereinigung per `query_iterator`-Durchzaehlung verifiziert:
+  **1.542.267 abfragbare Zeilen, exakt passend zur MongoDB-Erwartung.**
+- **Nebenbefund:** `get_collection_stats()`/`describe_index()` zeigen nach einer Loeschung
+  weiterhin die ALTE (zu hohe) `row_count` an, auch nach explizitem `flush()` -- Milvus loescht
+  Zeilen zunaechst nur "weich" (Delete-Marker), echte Abfragen (`query()`/`query_iterator()`)
+  filtern geloeschte Zeilen aber schon korrekt raus. Die Statistik-Funktionen aktualisieren sich
+  erst nach einer (automatischen, nicht manuell ausgeloesten) Kompaktierung. **Merke fuer
+  kuenftige Sessions:** bei Zweifeln an der Milvus-Zeilenzahl immer per `query_iterator()`
+  durchzaehlen, nicht auf `get_collection_stats()` verlassen.
+
+### Stufe 20: GPU-Typ jetzt tatsaechlich erzwingbar (`--accelerator NvidiaTeslaT4`)
+
+Nach drei Laeufen in Folge mit P100-Zuweisung (CPU-Fallback) wurde nach einem Weg gesucht, den
+GPU-Typ doch zu steuern -- entgegen der urspruenglichen Annahme aus Stufe 15/18 gibt es dafuer
+tatsaechlich einen (undokumentierten) Hebel:
+
+- `kaggle kernels push` hat ein verstecktes `--accelerator`-Flag (setzt intern ein `machine_shape`-
+  Feld auf der API-Anfrage), das in `kernel-metadata.json` NICHT dokumentiert ist und in der
+  lokalen `kaggle`-Paket-Hilfe auch keine gueltigen Werte auflistet ("allowed names are in an enum
+  that is not currently included in kagglesdk").
+- **Zwei Rateversuche fehlgeschlagen** (`GPU_T4X2`, `GpuT4x2`) -- beide wurden vom Server
+  stillschweigend ignoriert (kein Fehler, aber auch keine Wirkung, `machine_shape` blieb beim
+  generischen `"Gpu"`, weiterhin P100-Zuweisung).
+- **Per Websuche gefunden und verifiziert:** der korrekte Wert ist **`NvidiaTeslaT4`**
+  (dokumentiert in `github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md`, nicht im
+  Python-`kaggle`-Paket selbst). Am Test-Kernel bestaetigt: `kernels pull` zeigt zwar weiterhin nur
+  generisch `"machine_shape": "Gpu"` (die Metadaten-Ruecklese-Funktion scheint den spezifischen
+  Sub-Typ nicht widerzuspiegeln, unzuverlaessiger Test), aber der TATSAECHLICHE Lauf zeigte im Log
+  `"GPU verfuegbar und nutzbar: True"` **ohne** die sonst uebliche "Tesla P100 ... not compatible"-
+  Warnung -- klarer Beweis, dass diesmal eine kompatible GPU (T4) zugewiesen wurde.
+- **Fix:** `push_kernel()` in `scripts/kaggle_start_run.py` haengt jetzt automatisch
+  `--accelerator NvidiaTeslaT4` an jeden `kernels push`-Aufruf an. Gilt ab sofort fuer jeden
+  kuenftigen Lauf ueber unsere Automatisierung (Frontend-Pipeline UND manuelle CLI-Aufrufe ueber
+  dieses Skript).
+- **Erwarteter Effekt:** GPU-Embedding statt CPU-Fallback -- sollte den Durchsatz deutlich anheben
+  (T4 hat Tensor Cores, war in fruehreren Analysen als klar ueberlegen gegenueber P100 identifiziert,
+  siehe Stufe 15). Noch nicht an einem vollen 8h-Lauf verifiziert, nur am kurzen Test-Kernel.
+
+### Stufe 21: T4-Fix funktioniert am echten Lauf, aber neues Problem: Festplatte auf Kaggle voll
+
+Nach dem T4-Fix (Stufe 20) lief der naechste echte 8h-Lauf tatsaechlich auf einer T4 --
+Durchsatz stieg von ~1,7-2,4 Songs/s (CPU) auf anfangs ueber 27 Songs/s, dann stabil auf
+ca. 15-17 Songs/s (vermutlich Kaggle-typisches Burst-dann-Fair-Share-Verhalten bei kostenlosen
+GPUs). Ergebnis bis zum Absturz: **1.014.884 Songs verarbeitet** (0 MSD-Treffer -- Pass 1 ist nach
+4 Laeufen praktisch ausgeschoepft, alles Pass 2), verteilt auf ca. 1341 Ergebnis-Dateien.
+
+- **Neuer Absturz-Grund (noch nie zuvor aufgetreten):** `OSError: [Errno 28] No space left on
+  device` bei Minute 313 (nicht das 8h-Zeitlimit!). Weil die GPU so viel schneller ist, entsteht
+  in derselben Zeit viel mehr Ausgabedaten als vorher -- `/kaggle/working/` hat ein Speicherlimit,
+  das bei den langsameren CPU-Laeufen nie relevant war. Kernel-Status danach: `ERROR`.
+- **Fix 1 -- `check_status()`/`main()` in `kaggle_fetch_results.py` akzeptiert jetzt auch
+  `ERROR`-Status zum Abholen** (nicht nur `COMPLETE`): ein Absturz bedeutet nicht, dass keine
+  Ergebnisse existieren -- alle vor dem Crash erfolgreich geschriebenen Dateien bleiben bei
+  Kaggle abrufbar. Ohne diesen Fix waeren 1 Mio. Songs schlicht nie abgeholt worden.
+- **Fix 2 -- Netzwerk-Resilienz beim Download:** bei ~1341 Dateien (mehrere GB) trat ein
+  `ChunkedEncodingError`/`IncompleteRead` mitten im Download auf und hat den KOMPLETTEN
+  bisherigen Fortschritt weggeworfen (kein Retry vorher). `download_output()` versucht jetzt
+  pro Seite bis zu 5x mit 5s Pause, bevor aufgegeben wird.
+- **Fix 3 -- `force=False` statt `force=True`:** bei so vielen Dateien waere ein Wiederholungs-
+  versuch nach Fix 2 trotzdem sehr teuer gewesen, weil `force=True` bisher IMMER alles neu
+  herunterlud, auch bereits erfolgreich geladene Dateien. Jetzt: 0-Byte-Dateien (von einem
+  vorherigen Abbruch) werden vorher gezielt geloescht (damit sie neu geholt werden), alle
+  anderen bereits vorhandenen Dateien werden per `force=False` uebersprungen -- macht
+  Wiederholungsversuche bei grossen Downloads viel schneller (Resume statt Neustart).
+- **Bekannte Grenze, noch nicht behoben:** der Kernel selbst hat noch keine Logik, um VOR dem
+  Erreichen des Festplattenlimits sauber zu stoppen (nur das 8h-Zeitlimit wird geprueft, kein
+  Diskspace-Check). Bei zukuenftigen T4-Laeufen mit noch mehr gefundenen Songs koennte das erneut
+  auftreten -- Kandidat fuer einen kuenftigen Fix (`OUTPUT_FLUSH_SONGS` erhoehen hilft NICHT gegen
+  das Speicherlimit selbst, nur gegen die Anzahl der Dateien).
+
+### Stufe 22: Kritischer Milvus-Massen-Duplikat-Bug durch parallel laufende Fetch-Prozesse (Mio. doppelte Vektoren)
+
+Deutlich schwerwiegendere Wiederholung des Stufe-19-Problems, mit anderer Ursache:
+
+- **Ursache:** zwei Instanzen von `scripts/kaggle_fetch_results.py` liefen gleichzeitig (ein manueller
+  Aufruf + der Windows-Task-Scheduler-Lauf aus Stufe 14, oder zwei ueberlappende manuelle Neustarts).
+  Jede Instanz haelt ihre eigene In-Memory-Momentaufnahme der bereits verarbeiteten `genius_id`s (siehe
+  Stufe 17/19-Fix) -- lief eine zweite Instanz parallel, sah sie diese Menge nicht aktualisiert und
+  importierte dieselben "neuen" Songs unabhaengig nochmal. Der Stufe-19-Fix (Ausschlussmenge aus der
+  DB laden) schuetzt nur INNERHALB eines einzelnen Skriptlaufs, nicht gegen zwei gleichzeitige Laeufe.
+- **Fix:** Datei-Lock-Mutex ergaenzt (PID-Datei-basiert). `LOCK_FILE = .kaggle_fetch_results.lock`,
+  `_pid_is_alive(pid)` (prueft ueber `tasklist /FI "PID eq {pid}"`, ob der Prozess der gespeicherten
+  PID noch laeuft), `acquire_lock_or_exit()`/`release_lock()` umschliessen jetzt den kompletten
+  `main()`-Ablauf. Eine zweite Instanz beendet sich sofort, statt parallel zu importieren.
+- **Ausmass:** die Collection wuchs dadurch auf **15+ Mio. Zeilen** (statt der erwarteten ca. 2-4 Mio.)
+  -- deutlich groesser als der Stufe-19-Vorfall, und die eigentliche Ursache fuer die Speicherkrise in
+  Stufe 23.
+
+### Stufe 23: Milvus-Speicherkrise — Collection wegen Groesse nicht mehr ladbar, vier gescheiterte Fixversuche, Rebuild-Entscheidung
+
+Durch den Duplikat-Bug aus Stufe 22 war die Milvus-Collection auf 15+ Mio. Zeilen angewachsen. Symptom:
+die Collection liess sich nicht mehr laden (`"load segment failed, OOM if load, ... thresholdFactor =
+0.9"` -- der Query-Node verweigert das Laden, wenn der geschaetzte Speicherbedarf 90% des konfigurierten
+Limits ueberschreitet). Kritisch: **sowohl Suche ALS AUCH Loeschen erfordern zwingend den `Loaded`-Status**
+(per Test verifiziert: `delete` auf eine ungeladene Collection gibt `code=101 "collection not loaded"`)
+-- ein gezieltes "einfach mal 500k Songs zufaellig loeschen ohne alles zu laden" (Nutzerfrage) war damit
+technisch nicht moeglich.
+
+- **Nutzer-Prioritaetsentscheidung (wichtig fuer kuenftige Sessions):** semantische Suche IST die
+  Abschlussleistung fuer die Praktikums-Abgabe, keine Nebensache -- der Nutzer hat explizit angewiesen,
+  dieses Problem sofort zu loesen statt es zu verschieben oder nur MongoDB-seitig weiterzuarbeiten.
+- **Vier gescheiterte Fixversuche in Folge** (jeweils ueberprueft, dann verworfen):
+  1. `mmap.enabled=True` nur auf dem Index gesetzt (`alter_index_properties`) -- reichte nicht,
+     Abstuerze bei neuen Schreibzugriffen gingen weiter.
+  2. WSL2-Speicherlimit von 8GB auf 10GB erhoeht (`.wslconfig`, `wsl --shutdown`) -- reichte nicht;
+     der von Milvus geschaetzte Speicherbedarf skalierte proportional MIT dem verfuegbaren Speicher
+     mit (von ca. 8300MB/7946MB-Limit auf ca. 10850MB/9950MB-Limit) -- Hinweis darauf, dass Milvus bei
+     mehr verfuegbarem Speicher mehr Lade-Parallelitaet nutzt, nicht dass ein fester Bedarf existiert.
+  3. HNSW-Index gedroppt, FLAT-Index (Brute-Force, sollte leichter sein) neu angelegt -- stuerzte
+     trotzdem mit demselben OOM-Muster ab, bewies, dass die Roh-Datenmenge das Problem war, nicht die
+     Index-Komplexitaet.
+  4. `mmap.enabled=True` zusaetzlich auch auf dem FLAT-Index gesetzt (fehlte vorher) -- stuerzte
+     ebenfalls weiter ab.
+- **Finale Entscheidung:** Laden/Deduplizieren der aufgeblaehten Collection aufgegeben. Stattdessen
+  kompletter sauberer Neuaufbau: Collection droppen, MongoDB bereinigen (alle `genius_dataset`-Docs
+  loeschen, `genius_dataset_matched`-Docs auf "braucht wieder Lyrics" zuruecksetzen), Collection neu
+  anlegen (mmap von Anfang an auf Feld- UND Index-Ebene gesetzt), **mit expliziter Nutzer-Vorgabe: diesmal
+  weniger Songs insgesamt laden, um das Problem nicht erneut zu provozieren** -- feste Obergrenze
+  `MAX_FILES = 600` Parquet-Dateien (~300k Songs Zielgroesse) in `scripts/rebuild_milvus_clean.py`.
+
+### Stufe 24: Rebuild durchgefuehrt — gedeckelter Reimport, Resume-Skript mit Retry-Logik, erfolgreich abgeschlossen
+
+- `scripts/rebuild_milvus_clean.py`: `clean_mongo()` (loeschte 1.691.777 `genius_dataset`-Docs, setzte
+  163.986 `genius_dataset_matched`-Docs zurueck, leerte 1.272.197 Eintraege der Progress-Collection),
+  `recreate_collection()` (Collection gedroppt, mit identischem Schema wie `embed_lyrics_milvus.py` neu
+  angelegt, `mmap.enabled=True` sofort auf `embedding`- und `chunk_text`-Feld UND Index gesetzt, geladen).
+  Lief durch `clean_mongo()` und `recreate_collection()`, stuerzte dann in `import_capped()` bei ca.
+  275-300/600 Dateien mit einem nicht abgefangenen Milvus-RPC-Fehler ("Proxy is not ready yet" / Stream
+  removed) ab -- dieses Skript hatte noch keine Retry-Logik.
+- **`scripts/resume_capped_import.py` ergaenzt** (statt komplett neu zu starten und die bereits sicher
+  importierten ~2,24 Mio. Zeilen zu verlieren): ueberspringt bereits importierte `genius_id`s (per
+  MongoDB-Abfrage ermittelt), `with_retry()`-Wrapper (8 Versuche, 10s Pause) um jeden
+  Milvus-`insert()`-Aufruf. Selbstheilte danach mehrfach durch transiente RPC-Fehler
+  (`DeadlineExceeded`, "Proxy is not ready yet") ohne abzustuerzen.
+- **Ein Lauf des Resume-Skripts stoppte trotzdem einmal ganz** (bei 575/600 Dateien): ein
+  `grpc._channel._InactiveRpcError` ("Stream removed") liess den gRPC-Kanal des Clients dauerhaft
+  ungueltig werden ("Cannot invoke RPC on closed channel!") -- das ist NICHT durch Retries auf demselben
+  Client-Objekt behebbar, da der Kanal selbst kaputt ist, nicht nur der einzelne Request. Ursache war
+  keine echte Beschaedigung des Milvus-Containers (kein OOM-Kill, `RestartCount` blieb stabil bei 13,
+  Container lief durchgehend weiter) -- vermutlich eine kurzzeitige Proxy-Ueberlastung durch die hohe
+  CPU-Last (135%) waehrend des Imports. **Fix war simpel: das (unveraendert idempotente) Resume-Skript
+  einfach erneut gestartet** -- ein frischer `MilvusClient` verbindet sich neu, bereits importierte
+  Songs werden uebersprungen (298.200 in < 1 Minute), die restlichen 25 Dateien liefen sauber durch.
+- **Endergebnis:** **4.256.659 Zeilen in Milvus**, **306.842 `genius_dataset`-Songs in MongoDB**
+  (298.200 aus dem ersten Teil-Lauf + 8.642 aus dem abschliessenden Nachlauf). Milvus stabil, keine
+  weiteren OOM-Abstuerze seit dem Rebuild.
+- **Bekannter, noch nicht behobener Datenverlust:** die 163.986 vorher MSD-gematchten Songs wurden durch
+  `clean_mongo()` auf "braucht wieder Lyrics" zurueckgesetzt (Erwartung: werden beim gedeckelten Reimport
+  automatisch neu markiert). Das aktuell lokal vorhandene Parquet-Datenmaterial (aus dem juengsten
+  Kaggle-Lauf) besteht aber zu 100% aus Pass-2-Songs (0 MSD-Treffer durchgehend, per Kernel-Log
+  bestaetigt) -- die Original-Parquet-Dateien der ersten beiden Kaggle-Laeufe (die die MSD-Treffer
+  enthielten) sind lokal bereits geloescht (vermutlich durch die alte Version von
+  `kaggle_fetch_results.py`, vor dem "Dateien nach Verarbeitung nicht mehr loeschen"-Fix aus Stufe 18/21).
+  **Stand: 0 von 163.986 vorher gematchten Songs haben aktuell wieder Lyrics/Embeddings.** MongoDB
+  verfolgt sie korrekt als "brauchen Lyrics", ein kuenftiger Kaggle-Pass-1-Lauf wuerde sie automatisch
+  wieder finden -- **noch nicht gestartet, kein Termin dafuer festgelegt.** Semantische Suche selbst
+  funktioniert vollstaendig fuer die 306.842 aktuell vorhandenen Songs (per curl verifiziert, s.u.).
+
+### Stufe 25: Genius-Style-Frontend-Redesign (Lyrics-Detailansicht)
+
+Nutzerwunsch: die Song-Detailansicht soll wie auf genius.com aussehen -- Lyrics prominent im
+Hauptbereich, rechts eine vertikale Liste aehnlicher Songs mit den naechstliegenden Lyric-Ausschnitten.
+
+- **Backend (`app/main.py`):** `get_song_chunks()` (holt alle Chunks eines Songs per
+  `milvus_client.query(filter='mongo_id == "..."')`, sortiert nach `chunk_index`), `reconstruct_lyrics()`
+  (fuegt die ueberlappenden Chunks zu einem lesbaren Volltext zusammen -- schneidet dabei die ersten
+  `CHUNK_OVERLAP_WORDS` Woerter jedes Folge-Chunks ab, da Chunks sich um diese Anzahl Woerter
+  ueberlappen, siehe Chunking-Strategie aus Stufe 8). `similar_to_song()` liefert jetzt zusaetzlich ein
+  `lyrics`-Feld im Response.
+- **Frontend (`app/static/index.html`):** Detail-Modal auf 2-Spalten-Grid umgebaut (`max-w-6xl` statt
+  `max-w-lg`) -- links Titel/Metadaten/Genre-Badges + voller Lyrics-Text (`textContent`, kein
+  `innerHTML`, siehe XSS-Konvention aus Stufe 6), rechts eine scrollbare, vertikale Karten-Liste
+  aehnlicher Songs mit Score + Lyric-Ausschnitt pro Karte.
+  **Suche als Erklaerung fuer die Verzoegerung:** die Suche und der Detail-Endpoint waren beim ersten
+  Test nach dem Server-(Neu-)Start langsam (Modell-Kaltstart), NICHT wegen eines Codefehlers -- direkter
+  Test der zugrundeliegenden Milvus-Query (ohne Modell-Overhead) zeigte 0,07s fuer 17 Chunks.
+- **Verifiziert per curl** nach Abschluss des Rebuilds (Stufe 24): `/api/search?text=...` liefert
+  semantisch sinnvolle Treffer, `/api/songs/{id}/similar` liefert vollstaendigen, korrekt
+  rekonstruierten Lyrics-Text sowie die Liste aehnlicher Songs. **Visueller Browser-Test durch den
+  Nutzer steht noch aus** (bekannte Einschraenkung, siehe Abschnitt 7B: kein automatisierter
+  Screenshot-Test auf dieser Maschine moeglich).
+
+### Stufe 26: Laptop-Krise — fremder Hadoop-Stack, Docker-VHDX-Speicherplatz, zweiter Milvus-Duplikat-Vorfall
+
+Nutzer meldete "Laptop stirbt, RAM voll" + "Festplatte fast voll" kurz nach den Docker/Milvus-Arbeiten
+aus Stufe 22-25. Mehrere unabhaengige Ursachen gefunden und behoben:
+
+- **Fremder `auf11-hadoop`-Stack** (5 Hadoop-Container einer anderen Aufgabe) kam automatisch mit hoch,
+  weil `wsl --shutdown` (fuer eine `.wslconfig`-Aenderung) beim Neustart ALLE Container mit
+  `restart: unless-stopped` projektuebergreifend resumed, nicht nur die eigenen. Wiederholt aufgetreten
+  bei jedem weiteren `wsl --shutdown`/Docker-Desktop-Neustart in dieser Session -- **muss jedes Mal
+  manuell erneut geprueft und gestoppt werden** (`docker ps`, Spalte `com.docker.compose.project`).
+- **Docker-VHDX-Datei (`docker_data.vhdx`) waechst dynamisch und schrumpft nie von selbst:** war auf
+  564GB angewachsen bei nur ~283GB echter Docker-Nutzung (Rest = Blaehung durch Milvus-Neuladen/
+  -Kompaktierung nach dem Rebuild aus Stufe 24). Fix: Docker/WSL stoppen, `diskpart` (`select vdisk` /
+  `attach vdisk readonly` / `compact vdisk` / `detach vdisk`) als Administrator -- braucht UAC-Bestaetigung,
+  nicht automatisierbar ohne Nutzerinteraktion. **Wichtige Erkenntnis:** ein einzelner Kompaktierungs-
+  Durchgang reicht nicht, wenn vorher kein `fstrim` im WSL-Dateisystem lief -- Windows kann nur Bloecke
+  zurueckholen, die Linux als "frei" markiert hat. Erster Durchgang (nur die kleine, fast leere
+  Docker-Utility-Distro getrimmt) brachte nur 564GB->477GB. Erst ein zweiter Durchgang, bei dem VORHER
+  `wsl -d docker-desktop -- fstrim -av` bei laufendem Docker Desktop ausgefuehrt wurde (trimmt die echte
+  Datenplatte unter `/mnt/docker-desktop-disk`, nicht nur die kleine Utility-Distro), brachte die Datei
+  auf 309GB runter (283GB frei -> 236GB nach erneutem Wachstum durch weitere Milvus-Aktivitaet -> 236GB
+  frei final). Jeder Kompaktierungs-Durchgang dauert bei grossen Dateien 20-70+ Minuten (I/O-gebunden,
+  Fortschritt ueber "X Prozent bearbeitet" im diskpart-Log verfolgbar, Dateigroesse aendert sich erst
+  bei 100%, kann zwischenzeitlich sogar WACHSEN durch Umsortierungs-Scratch-Space).
+  **Fuer die Zukunft empfohlen (noch nicht eingerichtet):** WSL's "Sparse VHD"-Feature
+  (`wsl --manage <distro> --set-sparse true`) schrumpft die Datei laufend automatisch waehrend der
+  Nutzung -- wuerde manuelles Kompaktieren kuenftig ueberfluessig machen. Nutzer wollte das spaeter in
+  Ruhe einrichten, noch nicht umgesetzt.
+- **Zweiter Milvus/Mongo-Duplikat-Vorfall (unabhaengig von Stufe 22):** der Windows-Scheduled-Task
+  `LyricsSimilarity-KaggleFetch` (30-Min.-Automatik aus Stufe 14) lief die ganze Zeit ueber im
+  Hintergrund weiter, waehrend an Docker/VHDX gearbeitet wurde. Da die lokalen Genius-Parquet-Dateien
+  unveraendert vorhanden sind, aber die `genius_import_progress`-Collection durch den Notfall-Rebuild
+  (Stufe 24) geleert wurde OHNE dass die dortigen Custom-Skripte (`resume_capped_import.py`) sie
+  nachgepflegt haetten, sah der Task alle 600 Dateien faelschlich als "noch nicht verarbeitet" an und
+  importierte alle 306.842 Songs ein zweites Mal (501.097 Mongo-Dokumente, nur 306.842 eindeutige
+  `genius_id`, 194.255 Duplikate; Milvus entsprechend auf ~7,5 statt ~4,26 Mio. Zeilen aufgeblaeht).
+  **Fix:** Scheduled Task gestoppt UND deaktiviert (`Disable-ScheduledTask`), zwei noch laufende
+  `kaggle_fetch_results.py`-Prozesse manuell beendet, Lock-Datei aufgeraeumt. **Der Task bleibt bewusst
+  deaktiviert**, bis entweder die Progress-Collection-Pflege in Custom-Rebuild-Skripten nachgezogen wird
+  ODER der Nutzer ihn gezielt fuer einen neuen Kaggle-Lauf wieder aktiviert.
+- **Nutzer-Entscheidung (wichtig fuer alle kuenftigen Sessions):** die aktuelle Datenbankgroesse ist die
+  Obergrenze fuer diesen Laptop (nur 15,7GB RAM total, 10GB an WSL2 vergeben). Neue Daten duerfen nur
+  noch im Austausch gegen das Loeschen alter Daten hinzugefuegt werden, nicht mehr unbegrenzt --
+  siehe Claude-Memory `project_db_size_at_laptop_limit`.
+
+### Stufe 27: Duplikate aus Stufe 26 bereinigt + fehlender 21-Kuenstler-Korpus wiederhergestellt
+
+Zwei getrennte, aber zusammenhaengende Bugs vom Nutzer gemeldet und behoben:
+
+- **`scripts/dedup_genius_duplicates.py`** (neu): findet Duplikat-Gruppen (`source=genius_dataset`,
+  gleiche `genius_id`, `count>1`) per Aggregation, behaelt pro Gruppe die aelteste ObjectId (zuerst
+  importierte Kopie), loescht den Rest sowohl in MongoDB (`delete_many`) als auch die zugehoerigen
+  Milvus-Chunks (batchweise `mongo_id in [...]`-Filter, 500er-Batches). **Ergebnis: 194.255 Duplikate
+  entfernt**, MongoDB `genius_dataset` danach exakt 306.842 Dokumente = 306.842 eindeutige `genius_id`
+  (verifiziert). Milvus `get_collection_stats()` zeigt danach weiterhin kurzzeitig die alte, zu hohe
+  Zahl (bekanntes Soft-Delete-Verhalten, siehe Stufe 19) -- echte Abfragen filtern schon korrekt.
+- **Nutzer-Bugreport: Strophe aus "Goodbyes" (Post Malone) liefert wieder keinen Treffer** -- derselbe
+  Song, der schon in Stufe 8 als Testfall diente. **Ursache diesmal ganz anders:** der komplette
+  urspruengliche 21-Kuenstler-Korpus (5.983-6.177 Songs) hat in Milvus **0 Zeilen mehr** (Stichprobe:
+  50/50 Songs ohne jegliche Chunks), obwohl MongoDB sie weiterhin als `lyric_embedded: True` fuehrt.
+  Grund: der Notfall-Rebuild in Stufe 23/24 hat die komplette Milvus-Collection gedroppt und nur den
+  gedeckelten Genius-Import zurueckgespielt -- der urspruengliche, mit `embed_lyrics_milvus.py`
+  eingebettete 21-Kuenstler-Korpus wurde dabei nie wieder eingespielt.
+  **Fix -- `scripts/reembed_curated21.py`** (neu): laedt `merged.csv` wie das Original-Skript, matched
+  gegen MongoDB, prueft aber vorher batchweise (per `mongo_id in [...]`), welche Songs schon Vektoren
+  in Milvus haben (idempotent bei Wiederholung), und fuegt nur die fehlenden neu ein -- **OHNE** die
+  Collection zu droppen (im Gegensatz zum Original-Skript, das das bei jedem Lauf tut). **Ergebnis:
+  6.124 Songs neu eingebettet, 59.345 neue Chunks.** Verifiziert: "Goodbyes" liefert jetzt Score 0,81
+  als Top-Treffer fuer die exakte gemeldete Strophe.
+- **Lyrics-Rekonstruktions-Bug gefunden und gefixt** (Nebenfund beim Debuggen des Goodbyes-Falls,
+  Nutzer meldete verdoppelten Text am Ende eines kurzen Lincoln-Briefs): `reconstruct_lyrics()` in
+  `app/main.py` schnitt die Ueberlappung (`CHUNK_OVERLAP_WORDS`) nur ab, wenn ein Folge-Chunk MEHR
+  Woerter als die Ueberlappung hatte (`len(words) > CHUNK_OVERLAP_WORDS`). Ist der letzte Chunk eines
+  kurzen Songs KUERZER ODER GLEICH der Ueberlappung (haeufig bei kurzen Texten), bestand er komplett
+  aus bereits vorhandenem Text, wurde aber trotzdem UNGESCHNITTEN angehaengt -> die letzten ~20 Woerter
+  erschienen doppelt. Fix: Ueberlappung wird jetzt IMMER abgeschnitten; wird der Rest dadurch leer,
+  wird der Chunk komplett uebersprungen statt dupliziert angehaengt.
+- **Fehldiagnose beim Debuggen (Lehre fuer kuenftige Sessions):** waehrend des Re-Embed-Laufs erschienen
+  zwei `python.exe`-Prozesse mit identischer Kommandozeile (`.venv`- und System-Python), was faelschlich
+  als "zweiter, konkurrierender Lauf" (analog zu Stufe 22) interpretiert und einer davon gekillt wurde --
+  das killte tatsaechlich den eigenen laufenden Job (ein bekanntes Windows-Multiprocessing-Artefakt bei
+  torch/sentence-transformers, kein echtes Duplikat). Musste neu gestartet werden. Siehe Claude-Memory
+  `feedback_torch_multiproc_lookalike` fuer die Unterscheidungsregel.
+
+### Stufe 28: Kuenstler-Tab und Song-Detailansicht grundlegend ueberarbeitet
+
+Nutzer-Klarstellung zum Redesign aus Stufe 25: Song-Detail sollte KEIN Popup/Modal sein, sondern wie
+eine normale Website-Seite aussehen; Kuenstler-Tab sollte ALLE Kuenstler mit Lyrics zeigen (aktuell
+49.214), nicht nur die 21 kuratierten oder nur bei aktiver Suche.
+
+- **Neuer Endpoint `GET /api/artists/all`** (`app/main.py`): durchsucht/blaettert durch ALLE Kuenstler
+  mit `lyric_embedded: True` per Aggregation (`$group` nach `artist_name`, `song_count`), Standard-
+  sortierung nach Song-Anzahl absteigend (`$sort: {song_count: -1, _id: 1}`), Praefix-Regex (`^...`)
+  bei aktiver Suche (nutzt den bestehenden `artist_name`-Index), `offset`/`limit` fuer Pagination.
+  Genre/Land aus der `artists`-Collection (die 21 kuratierten) werden per Namens-Lookup gemerged, wo
+  vorhanden. **Bug gefunden:** Kuenstlernamen mit Sonderzeichen (`!!! (Chk Chk Chk)`, `"Big" Mac
+  McCann`) lieferten beim Anklicken keine Songs, weil `/api/songs?artist=...` den Namen ungeschuetzt
+  in eine Mongo-Regex einsetzte -- Klammern/Anfuehrungszeichen wurden als Regex-Syntax interpretiert.
+  Fix: `re.escape()` auf `q` (Titel) UND `artist` in `search_songs()` angewendet.
+  **Datenqualitaets-Beobachtung:** nach Sortierung nach Song-Anzahl stehen Autoren/Dichter (Lincoln,
+  Tolstoi, Dickens, Emily Dickinson) ganz oben, weil der Genius-Datensatz auch Literatur/Gedichte
+  enthaelt (Kategorie `misc`, ~26% aller Songs) und einzelne Werke in sehr viele "Song"-Kapitel
+  zerstueckelt sind (z.B. "War and Peace" = 1.887 Eintraege). Kein Bug, aber optisch auffaellig --
+  Genre-Verteilung insgesamt: rap 34%, misc 26%, rock 18%, pop 15%, country 4%, r&b 2%. Nutzer wollte
+  vorerst nichts filtern.
+- **Frontend (`app/static/index.html`):**
+  - Kuenstler-Tab: Suchfeld + `artists-grid` + Zurueck/Weiter-Pagination (60 pro Seite,
+    `loadArtistsPage()`), ersetzt die statische 21-Kuenstler-Karte.
+  - **Detail-Modal komplett entfernt** (`#modal-backdrop`/`#modal-panel` geloescht), ersetzt durch
+    eine echte Seiten-Section `#panel-song` (wie `panel-search`/`panel-artists`/etc.), die per
+    `setTab("song")` ein-/ausgeblendet wird -- kein Overlay/Backdrop mehr, "← Zurueck"-Button navigiert
+    zum vorherigen Tab (`tabBeforeSong`-Statusvariable, per `currentTab()`-Helper ermittelt). Inhalt
+    (Titel/Metadaten/Lyrics links, vertikale Liste aehnlicher Songs rechts) unveraendert aus Stufe 25
+    uebernommen, nur der Container getauscht.
+- **Verifiziert per curl:** `/api/artists/all` liefert sortierte/gefilterte Listen korrekt, Sonderzeichen-
+  Kuenstler liefern jetzt ihre Songs. JS-Syntax per `node --check` validiert.
+
+### Stufe 29: Race-Condition-Bug in der Freitext-Suche gefunden und gefixt
+
+**Nutzer-Beobachtung:** bei schnell aufeinanderfolgenden Suchanfragen unterschiedlicher Laenge (z.B.
+erst eine lange Strophe, dann eine kuerzere Zeile) blieb manchmal ein "veraltetes" Ergebnis stehen,
+unabhaengig davon ob die neue Eingabe laenger oder kuerzer war.
+
+- **Ursache:** `/api/search` embedded den Query-Text serverseitig (`model.encode()`), wobei laengere
+  Texte in mehrere 60-Wort-Chunks zerlegt werden (mehr Embedding-/Milvus-Suchvorgaenge = messbar
+  laengere Serverzeit). Der Enter-Such-Handler im Frontend (`searchInput.addEventListener("keydown")`)
+  hatte keinerlei Schutz gegen ueberlappende Anfragen: startete der Nutzer eine zweite (kuerzere,
+  schnellere) Anfrage, waehrend die erste (laengere, langsamere) noch lief, konnte die spaeter
+  eintreffende, aber zu einer AELTEREN Eingabe gehoerende Antwort das bereits angezeigte, aktuellere
+  Ergebnis ueberschreiben -- klassische Out-of-Order-Response-Race-Condition.
+- **Fix:** Sequenz-Zaehler (`searchRequestId`) in `app/static/index.html` -- jede Anfrage bekommt beim
+  Start eine ID, die Antwort wird nur noch gerendert, wenn diese ID beim Eintreffen weiterhin die
+  aktuellste ist (kein neuerer Request wurde zwischenzeitlich gestartet). Sonst wird die Antwort
+  stillschweigend verworfen.
+
+### Stufe 30: Systematische Genauigkeits-Analyse der Freitext-Suche + verifizierte Demo-Beispiele fuer den Vortrag
+
+Nutzerwunsch: pruefen, ab welcher Eingabelaenge die Suche ungenau wird, und einschaetzen ob das fuer
+die Abgabe vertretbar ist. Systematischer Test mit Praefixen abnehmender Laenge derselben bekannten
+Strophe ("Goodbyes", Post Malone, exakter Milvus-Chunk-Text als Ausgangspunkt):
+
+| Laenge | Rang "Goodbyes" | Score |
+|---|---|---|
+| 40 Woerter | **#1** | 0,816 |
+| 30 Woerter | **#1** | 0,773 |
+| 25 Woerter und kuerzer | nicht mehr in Top-10 | -- |
+| voller 59-Woerter-Text (2 Themen gemischt) | nicht in Top-26 | -- |
+
+- **Kippschwelle liegt bei ca. 25-30 zusammenhaengenden Woertern** zu EINEM Thema. Haengt direkt mit
+  der Design-Entscheidung `MIN_CHUNK_WORDS=15` (Stufe 8) zusammen -- kuerzere Chunks existieren im
+  Korpus gar nicht als eigenstaendige Eintraege, kurze Anfragen werden also strukturell gegen "zu
+  lange" gespeicherte Chunks verglichen.
+- **Ueberraschender Nebenbefund:** der VOLLE Strophentext (59 Woerter, deckt zwei unterschiedliche
+  Gedanken ab -- Kurt-Cobain-Vergleich + generischer "shut up"-Hook) schnitt schlechter ab als die
+  40-Woerter-Teilmenge. Grund: Sentence-Embeddings mitteln ueber den gesamten Text; die generische
+  Phrase "don't tell me to shut up" zieht das gemittelte Embedding weg vom spezifischen Inhalt hin zu
+  generischen "Shut Up"-Songs (Top-Treffer bei vollem Text: Titel mit "Shut Up" von R. Kelly, Ariana
+  Grande, Not Maj, etc.). Kein Bug -- bekanntes Verhalten gemittelter Satz-Embeddings bei
+  Mehrthema-Texten, `aggregate_hits()` selbst wurde geprueft und ist korrekt.
+- **Einschaetzung: vertretbar fuer die Abgabe.** Das ist normales, erwartbares Verhalten fuer
+  *semantische* (nicht Keyword-)Suche und eine gute Erkenntnis fuers Vortrags-Fazit: "Die Suche
+  funktioniert zuverlaessig ab einer zusammenhaengenden Strophe (~25-30 Woerter, ein Thema); kuerzere
+  oder thematisch gemischte Eingaben liefern zunehmend generische, aber semantisch plausible Treffer."
+  Reiht sich gut in die bereits dokumentierte Chunking-Analyse aus Stufe 8 ein.
+- **Zwei verifizierte Demo-Beispiele fuer den Vortrag** (echte Umschreibungen OHNE Original-Wörter,
+  beide per curl gegen `/api/search` bestaetigt):
+  1. **Reine Konzept-Verknuepfung, kein Song-Kontext, nur eine Personen-Umschreibung ohne Namen:**
+     Umschreibung: *"The lead singer of that famous grunge band from Seattle who took his own life in
+     1994."* (kein "Kurt", kein "Cobain", kein "Nirvana" im Text) → findet **"Kurt Cobain - Rolling
+     Stone Interview 10/25/93"** auf **Platz 1** (Score 0,581) -- ein echtes Interview-Transkript im
+     Korpus, rein ueber die inhaltliche Beschreibung der Person gefunden. Sauberster Beleg fuer
+     Konzeptverstaendnis statt Keyword-Matching, weil die Umschreibung nicht mal aus einem Songtext
+     stammt, sondern komplett frei formuliert ist.
+  2. **Exakter Song-Rueckfund per Umschreibung:** Original (Taylor Swift, "Forever & Always"): *"And I
+     stare at the phone, he still hasn't called and then you feel so low you can't feel nothing at
+     all"*. Umschreibung: *"I keep looking at my phone, waiting, but he never calls. That silence
+     makes me feel completely numb inside, like I can't feel anything at all anymore."* → findet
+     **"Forever & Always"** (alle 3 im Korpus vorhandenen Versionen) auf den Plaetzen 2, 4 und 5 --
+     ganz ohne ein einziges Original-Wort. Empfehlung: dieses Beispiel live im Vortrag vorfuehren, es
+     ist der ueberzeugendste Beleg fuer echte Semantik statt Keyword-Matching.
+
 ## 5. Sonstige Entscheidungen / Diskussionen (ohne Code-Konsequenz)
 
 - **Kafka wurde diskutiert, aber bewusst nicht umgesetzt** — siehe Abschnitt 1. Falls später doch gewünscht:
@@ -339,21 +1117,44 @@ verifiziert durch mehrere gezielte curl-Tests mit Original-Chunk-Text, User-Form
 
 ## 6. Offene Punkte / To-Do
 
-1. **UI-Redesign (Stufe 6) vom Nutzer visuell bestätigt** ("sieht gut aus"), aber mit zwei Kritikpunkten:
-   zu wenig Funktionalität, und keine Möglichkeit zu prüfen ob Ergebnisse inhaltlich richtig sind. Beides in
-   **Stufe 7** adressiert (`chunk_text`-Anzeige + Baseline/Lift-Statistik). Feinschliff/weiteres Feedback zur
-   Stufe-7-Ergänzung steht noch aus (Server wurde neu gestartet, aber visuelle Bestätigung des Nutzers zu
-   den Lyric-Ausschnitten und der Lift-Anzeige im Karte-Tab noch nicht eingegangen).
-2. **Reddit-Anbindung** (dritte heterogene Datenquelle) — Nutzer will das umsetzen, gerade in Planung.
-   `praw` (Reddit-API-Client) ist noch nicht installiert.
-3. **Vortrag (15 Min.) + Folien für Moodle** — noch nicht begonnen, laut Nutzer explizit niedrige Priorität
-   (Termin ist erst in ca. 2 Wochen ab dem 2026-07-02, Fokus liegt auf weiterer technischer Vertiefung).
-   LLM-Nutzung (Claude Code) muss laut Aufgabenstellung deklariert werden.
-4. Kleinere offene Fragen, die nie explizit entschieden wurden: Deduplizierung von Mehrfachtreffern bei
-   Full-Outer-Join-Duplikaten (aktuell: alle Kombinationen werden behalten, keine Deduplizierung); ob
-   `merged.csv` irgendwann durch einen direkten Mongo-Aggregation-Ansatz ersetzt werden soll (aktuell bewusst
-   nicht, siehe Begründung in Abschnitt 4/Stufe 1); Force-Directed-Graph ähnlicher Songs (nie konkret geplant,
-   nur als Idee erwähnt).
+1. **163.986 vorher MSD-gematchte Songs haben aktuell keine Lyrics/Embeddings mehr** (Datenverlust durch
+   den Milvus-Rebuild in Stufe 23/24). MongoDB verfolgt sie korrekt als "brauchen wieder Lyrics", aber die
+   noetigen Original-Parquet-Quelldateien sind lokal geloescht. Einzige Wiederherstellungsoption: ein neuer
+   Kaggle-**Pass-1**-Lauf (findet gezielt MSD-Treffer, siehe Stufe 11) — **noch nicht gestartet, kein Termin
+   festgelegt.** Semantische Suche selbst ist davon nicht beeintraechtigt (funktioniert vollstaendig fuer die
+   aktuell vorhandenen ~306.000 Songs), nur diese Teilmenge fehlt im Korpus. Der automatische
+   Kaggle-Fetch-Scheduled-Task ist seit Stufe 26 **bewusst deaktiviert** — muss vor einem neuen Kaggle-Lauf
+   erst wieder aktiviert werden (`Enable-ScheduledTask -TaskName "LyricsSimilarity-KaggleFetch"`), und die
+   Progress-Collection-Pflege muesste dafuer erst nachgezogen werden (siehe Stufe 26/27, sonst droht erneut
+   ein Doppel-Import).
+2. **WSL Sparse-VHD-Feature noch nicht eingerichtet** (`wsl --manage docker-desktop --set-sparse true`) —
+   wuerde das manuelle `diskpart compact`-Prozedere aus Stufe 26 (dauert 20-70+ Min., braucht UAC) kuenftig
+   ueberfluessig machen, indem die Docker-VHDX-Datei laufend automatisch schrumpft. Nutzer wollte das in
+   Ruhe nachholen, noch nicht umgesetzt.
+3. **Genius-Style-Frontend (Stufe 25/28, Song-Detailseite + paginierter Kuenstler-Tab) noch nicht vom
+   Nutzer im Browser visuell final bestaetigt** — alle Endpoints/JS-Syntax verifiziert, aber kein
+   Screenshot-Test (kein `chromium-cli` auf dieser Maschine, vom Nutzer als unverhaeltnismaessig abgelehnt).
+4. **Datenqualitaet "misc"-Kategorie im Kuenstler-Tab:** nach Sortierung nach Song-Anzahl (Stufe 28) stehen
+   Autoren/Dichter (Lincoln, Tolstoi, Dickens) ganz oben, weil der Genius-Datensatz auch Literatur/Gedichte
+   enthaelt und einzelne Werke in sehr viele "Song"-Kapitel zerstueckelt sind. **Nutzer wollte vorerst nichts
+   filtern** — als Option offen: `genre_tag != "misc"` als Default-Filter im Kuenstler-Tab.
+5. **Reddit-Anbindung** (dritte heterogene Datenquelle, Poller ueber `praw`) — Nutzer will das umsetzen,
+   gerade in Planung. `praw` ist noch nicht installiert, kein Code existiert bisher.
+6. **Vortrag (15 Min.) + Folien fuer Moodle** — noch nicht begonnen. Zwei verifizierte Demo-Beispiele fuer
+   die semantische Suche liegen bereit (siehe Stufe 30). LLM-Nutzung (Claude Code) muss laut Aufgabenstellung
+   im Vortrag deklariert werden.
+7. **Kaggle-Token-Rotation** (Sicherheitshinweis aus Stufe 11, Token war im Klartext im Chat gepostet) —
+   **Stand: nicht bestaetigt, ob das schon erfolgt ist.**
+8. Kleinere, nie explizit entschiedene Detailfragen: Deduplizierung von Mehrfachtreffern beim
+   Full-Outer-Join (aktuell: alle Kombinationen behalten); ob `merged.csv` durch einen direkten
+   Mongo-Aggregation-Ansatz ersetzt werden soll (aktuell bewusst nicht, siehe Stufe 1); Force-Directed-Graph
+   aehnlicher Songs (nie konkret geplant, nur als Idee erwaehnt).
+
+**Wiederkehrender Stolperstein (kein offener Punkt, aber jedes Mal neu pruefen):** der fremde
+`auf11-hadoop`-Docker-Compose-Stack (5 Hadoop-Container einer anderen Aufgabe) kommt nach jedem
+`wsl --shutdown`/Docker-Desktop-Neustart automatisch wieder hoch (`restart: unless-stopped`,
+projektuebergreifend) und zieht unnoetig RAM/CPU. Immer pruefen (`docker ps`, Spalte
+`com.docker.compose.project`) und bei Bedarf stoppen.
 
 ## 7. Probleme, Lösungen & mögliche Verbesserungen (Übersicht)
 
@@ -374,6 +1175,15 @@ Stufe (Abschnitt 4). Diese Übersicht ist zum schnellen Scannen gedacht, nicht a
 | 8 | Suchergebnisse zeigten nur einen Score, keine Nachvollziehbarkeit | `chunk_text` wurde nie in Milvus gespeichert | Milvus-Schema um `chunk_text` (VARCHAR) erweitert, Re-Embedding, Anzeige als Zitat unter jedem Treffer | Stufe 7 |
 | 9 | Ganze Strophe aus bekanntem Song eingegeben ergab falschen Top-Treffer (Nutzer-Bugreport, Post Malone "Goodbyes") | Feste 120-Wort-Chunks ignorieren Strophengrenzen, gespeicherter Chunk enthielt zusätzliche Zeilen vor der Strophe | Chunk-Größe auf 60 Wörter reduziert (dichtere Fenster) | Stufe 8 |
 | 10 | Nach Fix von #9: Suchergebnisse wurden teils bedeutungsloser Datenmüll (z.B. "johb", "얼쑤") | Kleinere Chunk-Größe erzeugt häufiger winzige 1-5-Wort-Rest-Chunks mit degenerierten Embeddings | `MIN_CHUNK_WORDS = 15`-Filter in `chunk_text()`, kurze Rest-Chunks werden verworfen (außer es ist der einzige Chunk eines Songs) | Stufe 8 |
+| 11 | Kaggle-Ergebnis-Download fand nur einen Bruchteil der laut Kaggle-Log verarbeiteten Songs (z.B. 34.535 statt 134.334) | `KaggleApi.kernels_output()` ist standardmäßig auf `page_size=20` paginiert, weitere Seiten wurden stillschweigend nicht abgeholt | `download_output()` paginiert jetzt explizit über `page_token`/`next_token`, bis alle Seiten geladen sind | Stufe 14 |
+| 12 | Kaggle-Status im Frontend zeigte immer "unbekannt" | `str(response.status)` liefert je nach API-Pfad `"COMPLETE"` oder `"KernelWorkerStatus.COMPLETE"` (Enum-Repr) — exakter Key-Lookup im Frontend fand nie einen Treffer | Substring-Suche (`lower.includes(key)`) statt exaktem Key-Vergleich in `loadKaggleStatus()` | Stufe 14 |
+| 13 | Massen-Duplikate in Milvus (15+ Mio. Zeilen statt ~2-4 Mio.) | Zwei Instanzen von `kaggle_fetch_results.py` liefen gleichzeitig (manuell + Task Scheduler), jede mit eigener In-Memory-Ausschlussmenge | Datei-Lock-Mutex (PID-Datei, `tasklist`-Liveness-Check) verhindert parallele Laeufe | Stufe 22 |
+| 14 | Milvus-Collection liess sich wegen Groesse nicht mehr laden (OOM beim Laden), Suche UND Delete dadurch blockiert | Duplikat-Bug (#13) blaehte die Collection weit ueber das Speicherlimit auf; vier Fixversuche (mmap-Index, mehr RAM, FLAT-Index, mmap-FLAT) scheiterten alle | Kompletter Rebuild: Collection+Mongo bereinigt, neu angelegt (mmap von Anfang an), Reimport mit fester Obergrenze (`MAX_FILES=600`, ~300k Songs) statt unbegrenzt | Stufe 23/24 |
+| 15 | Scheduled Task importierte 306.842 Genius-Songs ein zweites Mal (194.255 Duplikate) | Notfall-Rebuild (#14) leerte die `genius_import_progress`-Collection, ohne dass die Custom-Rebuild-Skripte sie nachpflegten -- der 30-Min.-Task sah alle Songs faelschlich als unverarbeitet | `dedup_genius_duplicates.py` (neu) entfernt Duplikate in Mongo+Milvus, Scheduled Task deaktiviert | Stufe 26/27 |
+| 16 | Kompletter urspruenglicher 21-Kuenstler-Korpus (u.a. "Goodbyes") in Milvus verschwunden, MongoDB zeigte trotzdem `lyric_embedded: True` | Notfall-Rebuild (#14) droppte die komplette Milvus-Collection und spielte nur den gedeckelten Genius-Import zurueck, nie den urspruenglichen Korpus | `reembed_curated21.py` (neu) embedded die 6.124 fehlenden Songs neu, OHNE die Collection zu droppen (im Gegensatz zum Original-Skript) | Stufe 27 |
+| 17 | Rekonstruierte Lyrics zeigten am Ende kurzer Songs wiederholten Text (z.B. Lincoln-Brief) | `reconstruct_lyrics()` schnitt die Chunk-Ueberlappung nur ab wenn der Folge-Chunk LAENGER als die Ueberlappung war -- bei kurzen letzten Chunks (komplett im Ueberlappungsbereich) wurde ungeschnitten angehaengt | Ueberlappung wird jetzt immer abgeschnitten; wird der Rest leer, wird der Chunk komplett uebersprungen | Stufe 27 |
+| 18 | Kuenstler mit Sonderzeichen im Namen (`!!! (Chk Chk Chk)`, `"Big" Mac McCann`) lieferten beim Anklicken keine Songs | `/api/songs?artist=...`/`?q=...` steckte den Namen ungeschuetzt in eine Mongo-Regex, Klammern/Anfuehrungszeichen wurden als Regex-Syntax interpretiert | `re.escape()` auf `q` und `artist` in `search_songs()` | Stufe 28 |
+| 19 | Bei schnell aufeinanderfolgenden Suchanfragen unterschiedlicher Laenge blieb manchmal ein veraltetes Ergebnis stehen | Laengere Anfragen brauchen serverseitig messbar laenger (mehr Chunks zu embedden) -- eine spaeter gestartete, aber schnellere Anfrage konnte von der Antwort einer aelteren, langsameren Anfrage ueberschrieben werden (Out-of-Order-Response) | Sequenz-Zaehler (`searchRequestId`) im Frontend verwirft veraltete Antworten | Stufe 29 |
 
 ### B. Akzeptierte Eigenschaften / bewusste Entscheidungen (kein "Fix" nötig, aber gut zu kennen)
 

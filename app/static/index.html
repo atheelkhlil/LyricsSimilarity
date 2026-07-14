@@ -45,7 +45,22 @@
 
     <!-- KUENSTLER -->
     <section id="panel-artists" class="hidden">
+      <input id="artist-search" type="text" autocomplete="off"
+        placeholder="Künstler durchsuchen (unter allen ~49.000 mit Lyrics) ..."
+        class="w-full rounded-xl bg-slate-900 border border-slate-700 p-4 text-sm mb-4 focus:outline-none focus:border-emerald-400" />
+      <p id="artists-hint" class="text-xs text-slate-500 mb-3"></p>
       <div id="artists-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+      <div class="flex items-center justify-center gap-3 mt-6">
+        <button id="artists-prev" class="px-4 py-2 rounded-lg bg-slate-800 text-sm hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed">← Zurück</button>
+        <span id="artists-page-label" class="text-xs text-slate-500"></span>
+        <button id="artists-next" class="px-4 py-2 rounded-lg bg-slate-800 text-sm hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed">Weiter →</button>
+      </div>
+    </section>
+
+    <!-- SONG-DETAIL (eigene Seite, kein Popup) -->
+    <section id="panel-song" class="hidden">
+      <button id="song-back-btn" class="text-sm text-slate-400 hover:text-emerald-400 mb-4">← Zurück</button>
+      <div id="song-content"></div>
     </section>
 
     <!-- KARTE -->
@@ -75,12 +90,14 @@
         oder alle für einen kompletten Neuaufbau. Manche Schritte dauern mehrere Minuten bis Stunden.
       </p>
 
+      <div id="kaggle-status-banner" class="hidden mb-4 p-3 rounded-lg border text-sm"></div>
+
       <div class="flex items-center gap-2 mb-2">
         <span class="text-xs uppercase tracking-wide text-slate-500">Auswahl</span>
         <button id="pipeline-select-all" class="text-xs text-emerald-400 hover:underline">alle</button>
         <button id="pipeline-select-none" class="text-xs text-emerald-400 hover:underline">keine</button>
       </div>
-      <div id="pipeline-steps" class="flex flex-col gap-2 mb-4"></div>
+      <div id="pipeline-steps" class="flex flex-col gap-4 mb-4"></div>
 
       <div class="flex gap-2">
         <button id="pipeline-start-btn" class="px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 font-medium hover:bg-emerald-400">
@@ -96,11 +113,6 @@
         <pre id="pipeline-log" class="bg-slate-900 border border-slate-800 rounded-lg p-3 text-xs text-slate-400 h-64 overflow-y-auto whitespace-pre-wrap"></pre>
       </div>
     </section>
-  </div>
-
-  <!-- DETAIL MODAL -->
-  <div id="modal-backdrop" class="hidden fixed inset-0 bg-black/70 z-30 flex items-center justify-center p-4">
-    <div id="modal-panel" class="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full max-h-[85vh] overflow-y-auto p-6 relative"></div>
   </div>
 
 <script>
@@ -264,52 +276,76 @@ searchInput.addEventListener("input", () => {
   }, 250);
 });
 
+let searchRequestId = 0;
 searchInput.addEventListener("keydown", async (e) => {
   if (e.key !== "Enter") return;
   const text = searchInput.value.trim();
   if (!text) return;
   document.getElementById("suggestions").innerHTML = "";
   renderResults([], "Suche läuft ...");
+  // Laengere Texte werden serverseitig in mehr Chunks zerlegt und brauchen dadurch messbar laenger
+  // (mehr Embedding-/Milvus-Aufrufe). Ohne diesen Schutz konnte eine spaeter gestartete, aber
+  // schnellere (kuerzere) Anfrage von einer vorherigen, langsameren (laengeren) Anfrage ueberschrieben
+  // werden, wenn die alte Antwort erst danach eintraf -- der Nutzer sah dann ein veraltetes Ergebnis.
+  const myRequestId = ++searchRequestId;
   try {
     const items = await api(`/api/search?text=${encodeURIComponent(text)}&top_k=12`);
+    if (myRequestId !== searchRequestId) return; // eine neuere Suche wurde inzwischen gestartet
     renderResults(items, `Freitext-Ergebnisse für "${text}"`);
   } catch (err) {
+    if (myRequestId !== searchRequestId) return;
     document.getElementById("results").innerHTML = `<p class="text-red-400 text-sm col-span-2">${esc(err.message)}</p>`;
   }
 });
 
+let tabBeforeSong = "search";
+
 async function openDetail(id, alsoShowSimilarAsResults) {
-  const backdrop = document.getElementById("modal-backdrop");
-  const panel = document.getElementById("modal-panel");
-  backdrop.classList.remove("hidden");
-  panel.innerHTML = `<p class="text-slate-400 text-sm">Lade ...</p>`;
+  const returningTab = document.getElementById("panel-song").classList.contains("hidden")
+    ? currentTab()
+    : tabBeforeSong;
+  tabBeforeSong = returningTab;
+  const content = document.getElementById("song-content");
+  setTab("song");
+  content.innerHTML = `<p class="text-slate-400 text-sm">Lade ...</p>`;
   try {
     const data = await api(`/api/songs/${id}/similar?top_k=12`);
     const ref = data.reference;
     const info = findArtistInfo(ref.artist_name);
     const genres = info ? info.genres : [];
-    panel.innerHTML = `
-      <button id="modal-close" class="absolute top-4 right-4 text-slate-400 hover:text-slate-100">✕</button>
-      <h2 class="text-xl font-bold">${esc(ref.title)}</h2>
-      <p class="text-emerald-300">${esc(ref.artist_name)}</p>
-      <div class="mt-2 text-sm text-slate-400 space-y-0.5">
-        ${ref.release_date ? `<div>Release: ${esc(ref.release_date)}</div>` : ""}
-        ${!ref.release_date && ref.year ? `<div>Jahr: ${esc(ref.year)}</div>` : ""}
-        ${ref.duration ? `<div>Dauer: ${Math.round(ref.duration)}s</div>` : ""}
-        ${ref.artist_hotttnesss ? `<div>Hotness: ${ref.artist_hotttnesss.toFixed(2)}</div>` : ""}
-        ${info && info.country ? `<div>Land: ${esc(info.country)}</div>` : ""}
+    content.innerHTML = `
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+        <div class="lg:col-span-2 min-w-0">
+          <h2 class="text-3xl font-bold leading-tight">${esc(ref.title)}</h2>
+          <p class="text-emerald-300 text-lg mt-1">${esc(ref.artist_name)}</p>
+          <div class="mt-2 text-sm text-slate-400 flex flex-wrap gap-x-4 gap-y-0.5">
+            ${ref.release_date ? `<span>Release: ${esc(ref.release_date)}</span>` : ""}
+            ${!ref.release_date && ref.year ? `<span>Jahr: ${esc(ref.year)}</span>` : ""}
+            ${ref.duration ? `<span>Dauer: ${Math.round(ref.duration)}s</span>` : ""}
+            ${ref.artist_hotttnesss ? `<span>Hotness: ${ref.artist_hotttnesss.toFixed(2)}</span>` : ""}
+            ${info && info.country ? `<span>Land: ${esc(info.country)}</span>` : ""}
+          </div>
+          <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(genres)}</div>
+          <hr class="my-5 border-slate-800" />
+          <div id="song-lyrics" class="text-slate-200 leading-relaxed whitespace-pre-wrap text-[15px]"></div>
+        </div>
+        <div class="lg:col-span-1 lg:border-l lg:border-slate-800 lg:pl-6 min-w-0">
+          <h3 class="text-xs uppercase tracking-wide text-slate-500 mb-3">Ähnliche Songs</h3>
+          <div id="song-similar" class="flex flex-col gap-3 lg:max-h-[80vh] lg:overflow-y-auto lg:pr-1"></div>
+        </div>
       </div>
-      <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(genres)}</div>
-      <hr class="my-4 border-slate-800" />
-      <h3 class="text-sm uppercase tracking-wide text-slate-500 mb-2">Ähnliche Songs</h3>
-      <div id="modal-similar" class="flex flex-col gap-2"></div>
     `;
-    document.getElementById("modal-close").addEventListener("click", closeDetail);
-    document.getElementById("modal-similar").innerHTML = data.similar.map(s => `
-      <button class="similar-item text-left p-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm" data-id="${esc(s.mongo_id)}">
-        <span class="font-medium">${esc(s.artist)}</span> — ${esc(s.title)}
-        <span class="text-slate-500 float-right">${s.score.toFixed(3)}</span>
-        ${excerptHtml(s.chunk_text, 140)}
+    document.getElementById("song-lyrics").textContent = data.lyrics || "Keine Lyrics verfügbar.";
+    document.getElementById("song-similar").innerHTML = data.similar.map(s => `
+      <button class="similar-item text-left p-4 rounded-lg bg-slate-800 border border-slate-700 hover:border-emerald-400 hover:bg-slate-700/70 transition text-sm" data-id="${esc(s.mongo_id)}">
+        <div class="flex items-start justify-between gap-3">
+          <div class="min-w-0">
+            <div class="font-medium truncate">${esc(s.title)}</div>
+            <div class="text-slate-400 text-xs truncate">${esc(s.artist)}</div>
+          </div>
+          <span class="text-emerald-400 text-xs font-mono shrink-0">${s.score.toFixed(3)}</span>
+        </div>
+        ${excerptHtml(s.chunk_text, 180)}
       </button>
     `).join("") || `<p class="text-slate-500 text-sm">Keine ähnlichen Songs gefunden.</p>`;
     document.querySelectorAll(".similar-item").forEach(btn => {
@@ -320,27 +356,34 @@ async function openDetail(id, alsoShowSimilarAsResults) {
       renderResults(data.similar, `Ähnlich zu ${ref.artist_name} — ${ref.title}`);
     }
   } catch (err) {
-    panel.innerHTML = `<button id="modal-close" class="absolute top-4 right-4 text-slate-400 hover:text-slate-100">✕</button><p class="text-red-400 text-sm">${esc(err.message)}</p>`;
-    document.getElementById("modal-close").addEventListener("click", closeDetail);
+    content.innerHTML = `<p class="text-red-400 text-sm">${esc(err.message)}</p>`;
   }
 }
 
-function closeDetail() {
-  document.getElementById("modal-backdrop").classList.add("hidden");
-}
-document.getElementById("modal-backdrop").addEventListener("click", (e) => {
-  if (e.target.id === "modal-backdrop") closeDetail();
-});
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(); });
+document.getElementById("song-back-btn").addEventListener("click", () => setTab(tabBeforeSong));
+
+let activeTab = "search";
+function currentTab() { return activeTab; }
 
 function setTab(tab) {
-  ["search", "artists", "map", "pipeline"].forEach(t => {
+  activeTab = tab;
+  ["search", "artists", "map", "pipeline", "song"].forEach(t => {
     document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== tab);
     const btn = document.querySelector(`.tab-btn[data-tab="${t}"]`);
-    btn.className = "tab-btn px-4 py-2 font-medium border-b-2 " + (t === tab ? "border-emerald-400 text-emerald-400" : "border-transparent text-slate-400 hover:text-slate-200");
+    if (btn) {
+      btn.className = "tab-btn px-4 py-2 font-medium border-b-2 " + (t === tab ? "border-emerald-400 text-emerald-400" : "border-transparent text-slate-400 hover:text-slate-200");
+    }
   });
   if (tab === "map" && !mapLoaded) loadEmbeddingMap();
-  if (tab === "pipeline") pollPipelineOnce();
+
+  if (tab === "pipeline") {
+    pollPipelineOnce();
+    loadKaggleStatus();
+    if (!kaggleStatusInterval) kaggleStatusInterval = setInterval(loadKaggleStatus, 30000);
+  } else if (kaggleStatusInterval) {
+    clearInterval(kaggleStatusInterval);
+    kaggleStatusInterval = null;
+  }
 }
 document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => setTab(btn.dataset.tab)));
 
@@ -459,6 +502,19 @@ async function loadEmbeddingMap() {
 
 const PIPELINE_ICONS = { pending: "⏳", running: "🔄", success: "✅", failed: "❌", cancelled: "🛑", skipped: "⚪" };
 let pipelineSelectedSteps = null; // null = noch nicht initialisiert, dann Default: alle an
+let pipelineMeta = null;
+let kaggleStatusInterval = null;
+
+async function loadPipelineMeta() {
+  if (pipelineMeta === null) {
+    pipelineMeta = await api("/api/pipeline/meta");
+  }
+  return pipelineMeta;
+}
+
+function metaFor(name) {
+  return (pipelineMeta || []).find(m => m.name === name) || { label: name, description: "", group: "Sonstige", destructive: false };
+}
 
 function renderPipelineStatus(data) {
   if (pipelineSelectedSteps === null) {
@@ -467,15 +523,37 @@ function renderPipelineStatus(data) {
   const isRunning = data.status === "running";
 
   const stepsEl = document.getElementById("pipeline-steps");
-  stepsEl.innerHTML = data.steps.map(s => `
-    <label class="flex items-center gap-2 text-sm ${isRunning ? "" : "cursor-pointer"}">
-      <input type="checkbox" class="pipeline-step-checkbox" data-step="${esc(s.name)}"
-        ${pipelineSelectedSteps.has(s.name) ? "checked" : ""} ${isRunning ? "disabled" : ""} />
-      <span>${PIPELINE_ICONS[s.status] || "⏳"}</span>
-      <span class="font-mono">${esc(s.name)}</span>
-      <span class="text-slate-500">${esc(s.status)}</span>
-    </label>
+  const groups = [];
+  const byGroup = {};
+  data.steps.forEach(s => {
+    const m = metaFor(s.name);
+    if (!byGroup[m.group]) { byGroup[m.group] = []; groups.push(m.group); }
+    byGroup[m.group].push({ step: s, meta: m });
+  });
+
+  stepsEl.innerHTML = groups.map(group => `
+    <div>
+      <div class="text-xs uppercase tracking-wide text-slate-500 mb-2">${esc(group)}</div>
+      <div class="flex flex-col gap-2">
+        ${byGroup[group].map(({ step: s, meta: m }) => `
+          <label class="flex items-start gap-2 text-sm p-2 rounded-lg border border-slate-800 ${isRunning ? "" : "cursor-pointer hover:border-slate-700"}">
+            <input type="checkbox" class="pipeline-step-checkbox mt-1" data-step="${esc(s.name)}"
+              ${pipelineSelectedSteps.has(s.name) ? "checked" : ""} ${isRunning ? "disabled" : ""} />
+            <span class="mt-0.5">${PIPELINE_ICONS[s.status] || "⏳"}</span>
+            <div class="flex-1">
+              <div class="flex items-center gap-2">
+                <span class="font-medium">${esc(m.label)}</span>
+                ${m.destructive ? '<span class="text-xs bg-red-900 text-red-300 px-2 py-0.5 rounded-full">⚠ überschreibt Daten</span>' : ""}
+                <span class="text-xs text-slate-500">${esc(s.status)}</span>
+              </div>
+              <div class="text-xs text-slate-500 mt-0.5">${esc(m.description)}</div>
+            </div>
+          </label>
+        `).join("")}
+      </div>
+    </div>
   `).join("");
+
   stepsEl.querySelectorAll(".pipeline-step-checkbox").forEach(cb => {
     cb.addEventListener("change", () => {
       if (cb.checked) pipelineSelectedSteps.add(cb.dataset.step);
@@ -504,10 +582,35 @@ function renderPipelineStatus(data) {
 }
 
 async function pollPipelineOnce() {
+  await loadPipelineMeta();
   const data = await api("/api/pipeline/status");
   renderPipelineStatus(data);
   if (data.status === "running") {
     setTimeout(pollPipelineOnce, 2000);
+  }
+}
+
+const KAGGLE_STATUS_STYLES = {
+  "running": { css: "bg-amber-950 border-amber-800 text-amber-300", label: "läuft" },
+  "complete": { css: "bg-emerald-950 border-emerald-800 text-emerald-300", label: "fertig" },
+  "error": { css: "bg-red-950 border-red-800 text-red-300", label: "Fehler" },
+  "queued": { css: "bg-amber-950 border-amber-800 text-amber-300", label: "wartet in der Warteschlange" },
+  "not_found": { css: "bg-slate-900 border-slate-800 text-slate-500", label: "noch nicht gestartet" },
+  "unknown": { css: "bg-slate-900 border-slate-800 text-slate-500", label: "unbekannt" },
+};
+
+async function loadKaggleStatus() {
+  const banner = document.getElementById("kaggle-status-banner");
+  try {
+    const data = await api("/api/kaggle/status");
+    const lower = (data.status || "unknown").toLowerCase();
+    const key = Object.keys(KAGGLE_STATUS_STYLES).find(k => lower.includes(k)) || "unknown";
+    const style = KAGGLE_STATUS_STYLES[key];
+    banner.className = "mb-4 p-3 rounded-lg border text-sm " + style.css;
+    banner.innerHTML = `<b>Kaggle-GPU-Kernel:</b> ${esc(style.label)} <span class="opacity-70">(${esc(data.slug)})</span>`;
+    banner.classList.remove("hidden");
+  } catch (err) {
+    banner.classList.add("hidden");
   }
 }
 
@@ -525,7 +628,8 @@ document.getElementById("pipeline-select-none").addEventListener("click", async 
 document.getElementById("pipeline-start-btn").addEventListener("click", async () => {
   const steps = Array.from(pipelineSelectedSteps || []);
   if (!steps.length) { alert("Keine Schritte ausgewählt."); return; }
-  if (!confirm(`${steps.length} Schritt(e) starten:\n${steps.join("\n")}\n\nKann je nach Schritt mehrere Minuten bis Stunden dauern. Fortfahren?`)) return;
+  const labels = steps.map(name => metaFor(name).label);
+  if (!confirm(`${steps.length} Schritt(e) starten:\n${labels.join("\n")}\n\nKann je nach Schritt mehrere Minuten bis Stunden dauern. Fortfahren?`)) return;
   try {
     const resp = await fetch("/api/pipeline/start", {
       method: "POST",
@@ -555,17 +659,22 @@ document.getElementById("pipeline-stop-btn").addEventListener("click", async () 
   pollPipelineOnce();
 });
 
-async function init() {
-  artistsCache = await api("/api/artists");
-  buildGenreChips();
-  buildArtistChips();
+const ARTISTS_PAGE_SIZE = 60;
+let artistsOffset = 0;
+let artistsQuery = "";
+let artistsLastPageCount = 0;
 
+function renderArtistsGrid(list) {
   const grid = document.getElementById("artists-grid");
-  grid.innerHTML = artistsCache.map(a => `
+  if (!list.length) {
+    grid.innerHTML = `<p class="text-slate-500 text-sm col-span-2">Keine Künstler gefunden.</p>`;
+    return;
+  }
+  grid.innerHTML = list.map(a => `
     <button class="artist-card text-left p-4 rounded-lg bg-slate-900 border border-slate-800 hover:border-emerald-400 transition" data-artist="${esc(a.artist_name)}">
       <div class="flex items-center justify-between">
         <span class="font-medium">${esc(a.artist_name)}</span>
-        <span class="text-xs text-slate-500">${esc(a.country || "?")}</span>
+        <span class="text-xs text-slate-500">${a.country ? esc(a.country) : (a.song_count ? `${a.song_count} Songs` : "")}</span>
       </div>
       <div class="mt-2 flex flex-wrap gap-1">${genreBadgesHtml(a.genres)}</div>
     </button>
@@ -576,6 +685,48 @@ async function init() {
       browseArtist(btn.dataset.artist);
     });
   });
+}
+
+async function loadArtistsPage() {
+  const hint = document.getElementById("artists-hint");
+  const items = await api(`/api/artists/all?q=${encodeURIComponent(artistsQuery)}&offset=${artistsOffset}&limit=${ARTISTS_PAGE_SIZE}`);
+  artistsLastPageCount = items.length;
+  renderArtistsGrid(items);
+  const from = items.length ? artistsOffset + 1 : 0;
+  const to = artistsOffset + items.length;
+  hint.textContent = artistsQuery
+    ? `Künstler ${from}–${to} (Name beginnt mit "${artistsQuery}")`
+    : `Künstler ${from}–${to}, sortiert nach Anzahl Songs mit Lyrics`;
+  document.getElementById("artists-prev").disabled = artistsOffset === 0;
+  document.getElementById("artists-next").disabled = items.length < ARTISTS_PAGE_SIZE;
+  document.getElementById("artists-page-label").textContent = `Seite ${Math.floor(artistsOffset / ARTISTS_PAGE_SIZE) + 1}`;
+}
+
+let artistSearchTimeout = null;
+document.getElementById("artist-search").addEventListener("input", (e) => {
+  clearTimeout(artistSearchTimeout);
+  artistSearchTimeout = setTimeout(() => {
+    artistsQuery = e.target.value.trim();
+    artistsOffset = 0;
+    loadArtistsPage();
+  }, 250);
+});
+
+document.getElementById("artists-prev").addEventListener("click", () => {
+  artistsOffset = Math.max(0, artistsOffset - ARTISTS_PAGE_SIZE);
+  loadArtistsPage();
+});
+document.getElementById("artists-next").addEventListener("click", () => {
+  if (artistsLastPageCount < ARTISTS_PAGE_SIZE) return;
+  artistsOffset += ARTISTS_PAGE_SIZE;
+  loadArtistsPage();
+});
+
+async function init() {
+  artistsCache = await api("/api/artists");
+  buildGenreChips();
+  buildArtistChips();
+  loadArtistsPage();
 
   setTab("search");
 }
